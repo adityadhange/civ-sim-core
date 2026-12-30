@@ -2,7 +2,7 @@ export const MAX_MEMORY_ENTRIES = 30;
 export const MEMORY_DECAY_FACTOR = 0.985;
 export const MEMORY_MIN_STRENGTH = 0.05;
 
-export type MemoryKind = 'resource_site' | 'social_event' | 'hazard';
+export type MemoryKind = 'resource_site' | 'social_event' | 'hazard' | 'crop_plot';
 
 export interface MemoryEntry {
   id: string;
@@ -88,6 +88,22 @@ export function findStrongestResourceMemory(
   let bestScore = 0;
   for (const m of memories) {
     if (m.kind !== 'resource_site' || m.valence <= 0) continue;
+    const score = m.valence * m.strength;
+    if (score > bestScore) {
+      bestScore = score;
+      best = m;
+    }
+  }
+  return best;
+}
+
+export function findStrongestCropPlotMemory(
+  memories: readonly MemoryEntry[]
+): MemoryEntry | null {
+  let best: MemoryEntry | null = null;
+  let bestScore = 0;
+  for (const m of memories) {
+    if (m.kind !== 'crop_plot' || m.valence <= 0) continue;
     const score = m.valence * m.strength;
     if (score > bestScore) {
       bestScore = score;
