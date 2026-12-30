@@ -416,7 +416,7 @@ export function stepWorldEcology(world: WorldState, season: Season): void {
       if (tile.cultivation > 0.15) {
         tile.soilFertility = Math.max(
           MIN_SOIL_FERTILITY,
-          tile.soilFertility - 0.00025 * tile.cultivation
+          tile.soilFertility - 0.00014 * tile.cultivation
         );
       } else if (tile.soilFertility < baseFert) {
         tile.soilFertility = Math.min(baseFert, tile.soilFertility + 0.0002);

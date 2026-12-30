@@ -111,7 +111,8 @@ function findTradeableTool(agent: AgentState): ToolItem | null {
 export function tryExecuteBilateralBarter(
   a: AgentState,
   b: AgentState,
-  season: Season
+  season: Season,
+  minGain = 0.05
 ): BarterSwapResult | null {
   const mutualMinTrust = Math.min(a.trust[b.id] ?? 0, b.trust[a.id] ?? 0);
   if (mutualMinTrust < -0.2) return null;
@@ -150,7 +151,7 @@ export function tryExecuteBilateralBarter(
           if (qtyB > haveB || qtyB > capA) continue;
           const gainA = muA[giveB] * qtyB - muA[giveA] * qtyA;
           const gainB = muB[giveA] * qtyA - muB[giveB] * qtyB;
-          if (gainA > 0.05 && gainB > 0.05) {
+          if (gainA > minGain && gainB > minGain) {
             const combined = gainA + gainB;
             if (combined > bestScore) {
               bestScore = combined;
@@ -172,7 +173,7 @@ export function tryExecuteBilateralBarter(
         if (qtyB > haveB || qtyB > capA) continue;
         const gainA = muA[giveB] * qtyB - muA.tool;
         const gainB = muB.tool - muB[giveB] * qtyB;
-        if (gainA > 0.05 && gainB > 0.05) {
+        if (gainA > minGain && gainB > minGain) {
           const combined = gainA + gainB;
           if (combined > bestScore) {
             bestScore = combined;
@@ -200,7 +201,7 @@ export function tryExecuteBilateralBarter(
         if (qtyA > haveA || qtyA > capB) continue;
         const gainA = muA.tool - muA[giveA] * qtyA;
         const gainB = muB[giveA] * qtyA - muB.tool;
-        if (gainA > 0.05 && gainB > 0.05) {
+        if (gainA > minGain && gainB > minGain) {
           const combined = gainA + gainB;
           if (combined > bestScore) {
             bestScore = combined;

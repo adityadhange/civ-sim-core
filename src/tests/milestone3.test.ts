@@ -147,7 +147,7 @@ describe('Milestone 3 Verification Suite', () => {
 
     const tool = agent.tools[0]!;
     let broke = false;
-    for (let i = 0; i < 60 && !broke; i++) {
+    for (let i = 0; i < 350 && !broke; i++) {
       const res = applyToolWear(agent.tools, tool, agent.skills.crafting);
       if (res.broke) broke = true;
     }

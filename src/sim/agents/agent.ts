@@ -57,6 +57,7 @@ export interface AgentState {
   generation: number;
   parentIds: string[];
   lastBirthTick: number;
+  lastTradeTick: number;
   alive: boolean;
   hunger: number; // 0..100
   health: number; // 0..100
@@ -154,6 +155,7 @@ export function createAgent(
     generation,
     parentIds,
     lastBirthTick: -ticksPerYear * 2,
+    lastTradeTick: -30,
     alive: true,
     hunger: prng.nextFloat(10, 25),
     health: prng.nextFloat(85, 100),
@@ -301,7 +303,7 @@ function tryAccidentalSeedDrop(
   prng: PRNG
 ): void {
   if (!tile || !isFertileBiome(tile.biome)) return;
-  if (agent.inventoryFood < 2.2 || tile.plantedSeeds >= MAX_PLANTED_SEEDS) return;
+  if (agent.inventoryFood < 3.2 || tile.plantedSeeds >= MAX_PLANTED_SEEDS) return;
   const prob = tile.plantedSeeds === 0 ? 0.015 : 0.008;
   if (!prng.chance(prob)) return;
 
@@ -319,9 +321,13 @@ function selectCraftCandidate(
   agent: AgentState,
   currentTile: TileState | undefined
 ): ToolKind | null {
-  const hasHoe = agent.tools.some((t) => t.kind === 'digging_hoe');
-  const hasBlade = agent.tools.some((t) => t.kind === 'stone_blade');
-  const hasStick = agent.tools.some((t) => t.kind === 'foraging_stick');
+  if (agent.tools.length >= 1 && agent.inventoryWood < 1.8) {
+    return null;
+  }
+
+  const hasHoe = agent.tools.some((t) => t.kind === 'digging_hoe' && t.durability > 0);
+  const hasBlade = agent.tools.some((t) => t.kind === 'stone_blade' && t.durability > 0);
+  const hasStick = agent.tools.some((t) => t.kind === 'foraging_stick' && t.durability > 0);
   const nearFertile = currentTile ? isFertileBiome(currentTile.biome) : false;
 
   const order: ToolKind[] = nearFertile
@@ -341,11 +347,6 @@ function selectCraftCandidate(
     }
   }
 
-  for (const kind of order) {
-    if (canCraftTool(agent.inventoryWood, agent.inventoryStone, agent.tools, kind)) {
-      return kind;
-    }
-  }
   return null;
 }
 
@@ -443,8 +444,8 @@ export function stepAgentBiologyAndUtility(
   const currentTile = getTile(world, agent.x, agent.y);
 
   // Utility AI scoring (Maslow hierarchy: food security gates non-food labor)
-  const foodSecure = agent.hunger < 60 && agent.inventoryFood >= 2.5;
-  const autumnCaution = season === 'autumn' && agent.inventoryFood < 5.5 ? 0.45 : 1.0;
+  const foodSecure = agent.hunger < 48 && agent.inventoryFood >= 3.8;
+  const autumnCaution = season === 'autumn' && agent.inventoryFood < 6.0 ? 0.2 : 1.0;
 
   const eatScore = agent.inventoryFood > 0.2 ? (agent.hunger / 100) * 1.45 : 0;
   const restScore =
@@ -487,7 +488,7 @@ export function stepAgentBiologyAndUtility(
   const craftCandidate = foodSecure ? selectCraftCandidate(agent, currentTile) : null;
   const craftToolScore =
     craftCandidate !== null
-      ? (agent.tools.length === 0 ? 0.92 : 0.56) *
+      ? (agent.tools.length === 0 ? 0.92 : 0.22) *
         (1 + 0.55 * agent.skills.crafting) *
         autumnCaution
       : 0;
@@ -495,6 +496,21 @@ export function stepAgentBiologyAndUtility(
   const hasCropKnowledge =
     agent.knownDiscoveries.includes(SKILL_AGRICULTURE_TEND) ||
     findStrongestCropPlotMemory(agent.memories) !== null;
+  const hasNearbyCropPlotMemory = agent.memories.some(
+    (m) =>
+      m.kind === 'crop_plot' &&
+      currentTile &&
+      Math.abs(m.x - currentTile.x) + Math.abs(m.y - currentTile.y) <= PERCEPTION_RADIUS * 2
+  );
+  const tileStarted =
+    currentTile !== undefined &&
+    (currentTile.plantedSeeds >= 0.05 || currentTile.cultivation >= 0.05);
+  const canStartNewPlot =
+    currentTile !== undefined &&
+    agent.inventoryFood >= 4.5 &&
+    !hasNearbyCropPlotMemory &&
+    currentTile.soilFertility >= 0.75 * biomeBaseFertility(currentTile.biome) &&
+    currentTile.foodStock < currentTile.maxFoodStock * 0.85;
   const hasHoe = agent.tools.some((t) => t.kind === 'digging_hoe');
   const tendPlotScore =
     foodSecure &&
@@ -502,10 +518,7 @@ export function stepAgentBiologyAndUtility(
     currentTile &&
     isFertileBiome(currentTile.biome) &&
     currentTile.cultivation < 0.98 &&
-    (hasCropKnowledge ||
-      currentTile.plantedSeeds >= 0.05 ||
-      currentTile.cultivation >= 0.05 ||
-      (agent.traits.curiosity > 0.45 && agent.inventoryFood >= 3.5))
+    (tileStarted || (canStartNewPlot && (hasCropKnowledge || agent.traits.curiosity > 0.45)))
       ? (0.5 +
           (currentTile.cultivation < 0.4 ? 0.34 : 0.12) +
           (hasHoe ? 0.18 : 0) +
@@ -572,7 +585,7 @@ export function stepAgentBiologyAndUtility(
     const consumed = Math.min(agent.inventoryFood, Math.max(0, needed));
     agent.inventoryFood -= consumed;
     world.ledger.consumedFood += consumed;
-    agent.hunger = clamp(agent.hunger - consumed * 11.2, 0, 100);
+    agent.hunger = clamp(agent.hunger - consumed * 11.8, 0, 100);
     if (agent.hunger < 40) {
       agent.health = clamp(agent.health + 0.4, 0, 100);
     }
@@ -691,7 +704,7 @@ export function stepAgentBiologyAndUtility(
     const prevCultivation = currentTile.cultivation;
     let sown = 0;
 
-    if (agent.inventoryFood >= 2.8 && currentTile.plantedSeeds < 1.2) {
+    if (agent.inventoryFood >= 4.5 && currentTile.plantedSeeds < 1.2) {
       const seedCap = Math.max(0, MAX_PLANTED_SEEDS - currentTile.plantedSeeds);
       sown = Math.min(0.25, seedCap, agent.inventoryFood);
       if (sown > 0.001) {
@@ -804,7 +817,7 @@ export function stepAgentBiologyAndUtility(
     const consumed = Math.min(agent.inventoryFood, 1.5);
     agent.inventoryFood -= consumed;
     world.ledger.consumedFood += consumed;
-    agent.hunger = clamp(agent.hunger - consumed * 11.2, 0, 100);
+    agent.hunger = clamp(agent.hunger - consumed * 11.8, 0, 100);
   }
 
   // Independent skill discovery (strictly per-agent, no global unlocks)

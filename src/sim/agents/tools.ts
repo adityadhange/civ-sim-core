@@ -79,8 +79,9 @@ export function applyToolWear(
   tool: ToolItem,
   craftingSkill: number
 ): { broke: boolean; brokenTool?: ToolItem } {
-  const rawWear = 1.0 - craftingSkill * 0.35;
-  const wear = Math.max(0.65, Math.min(1.0, Number.isFinite(rawWear) ? rawWear : 1.0));
+  const safeSkill = Number.isFinite(craftingSkill) ? craftingSkill : 0;
+  const rawWear = 0.16 * (1 - safeSkill * 0.35);
+  const wear = Math.max(0.10, Math.min(0.25, Number.isFinite(rawWear) ? rawWear : 0.16));
   tool.durability -= wear;
 
   if (tool.durability <= 0) {

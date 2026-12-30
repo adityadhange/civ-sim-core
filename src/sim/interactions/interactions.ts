@@ -116,10 +116,15 @@ export function resolveLocalInteractions(
           seenPairs.add(pairKey);
 
           // 0. Bilateral Barter via subjective marginal utility (no global price table)
-          const barter = tryExecuteBilateralBarter(a, b, season);
+          const barter =
+            tick - a.lastTradeTick >= 25 && tick - b.lastTradeTick >= 25
+              ? tryExecuteBilateralBarter(a, b, season, 0.18)
+              : null;
           if (barter) {
-            adjustPeerTrust(a, b.id, 0.12, aliveSet);
-            adjustPeerTrust(b, a.id, 0.12, aliveSet);
+            a.lastTradeTick = tick;
+            b.lastTradeTick = tick;
+            adjustPeerTrust(a, b.id, 0.03, aliveSet);
+            adjustPeerTrust(b, a.id, 0.03, aliveSet);
             recordMemory(
               a.memories,
               {
@@ -413,6 +418,7 @@ export function resolveLocalInteractions(
               generation: childGen,
               parentIds: [a.id, b.id],
               lastBirthTick: tick,
+              lastTradeTick: -30,
               alive: true,
               hunger: 15,
               health: 95,
