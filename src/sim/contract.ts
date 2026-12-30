@@ -40,6 +40,10 @@ export interface AgentSnapshot {
     riskTolerance: number;
   };
   knownDiscoveries: string[];
+  generation: number;
+  parentIds: string[];
+  reputation: number;
+  memoryCount: number;
 }
 
 export interface HistoricalEvent {
@@ -63,6 +67,11 @@ export interface TelemetryPoint {
   deathsStarvation: number;
   deathsAge: number;
   discoveriesCount: number;
+  births: number;
+  avgGeneration: number;
+  activeKnowledgeTypes: string[];
+  sharesCount: number;
+  theftsCount: number;
 }
 
 export interface WorldSnapshot {

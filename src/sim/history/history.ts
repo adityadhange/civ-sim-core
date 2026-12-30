@@ -8,8 +8,14 @@ export interface AnnualKeyframe {
   prngState: number;
   nextAgentSeq: number;
   nextEventSeq: number;
+  nextMemorySeq: number;
   deathsStarvation: number;
   deathsAge: number;
+  birthsCount: number;
+  sharesCount: number;
+  theftsCount: number;
+  knowledgeLossesCount: number;
+  previousActiveSkills: string[];
   world: WorldState;
   agents: AgentState[];
   eventsLength: number;
@@ -29,10 +35,11 @@ export function cloneWorldState(world: WorldState): WorldState {
 export function cloneAgents(agents: AgentState[]): AgentState[] {
   return agents.map((a) => ({
     ...a,
-    trustByAgent: { ...a.trustByAgent },
+    parentIds: [...a.parentIds],
+    trust: { ...a.trust },
     traits: { ...a.traits },
     knownDiscoveries: [...a.knownDiscoveries],
-    memorySites: a.memorySites.map((m) => ({ ...m })),
+    memories: a.memories.map((m) => ({ ...m })),
   }));
 }
 
@@ -58,6 +65,7 @@ export class HistoryLedger {
   public saveKeyframe(frame: AnnualKeyframe): void {
     this.keyframes.set(frame.year, {
       ...frame,
+      previousActiveSkills: [...frame.previousActiveSkills],
       world: cloneWorldState(frame.world),
       agents: cloneAgents(frame.agents),
     });

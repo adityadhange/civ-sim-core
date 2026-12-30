@@ -1,12 +1,12 @@
 {
   "name": "civ-sim-core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build:bundle": "esbuild src/sim/index.ts --bundle --format=esm --target=es2022 --sourcemap --outfile=dist/v0.1/engine.js && cp src/sim/contract.ts dist/v0.1/contract.ts",
+    "build:bundle": "esbuild src/sim/index.ts --bundle --format=esm --target=es2022 --sourcemap --outfile=dist/v0.2/engine.js && cp src/sim/contract.ts dist/v0.2/contract.ts",
     "verify": "npm run typecheck && npm run test && npm run build:bundle"
   },
   "devDependencies": {

@@ -12,7 +12,7 @@ import type {
   WorldConfig,
   WorldSnapshot,
 } from './contract.js';
-import { countDistinctLivingDiscoveries } from './emergence/emergence.js';
+import { getActiveKnowledgeTypes } from './emergence/emergence.js';
 import { cloneAgents, cloneWorldState, HistoryLedger } from './history/history.js';
 import { resolveLocalInteractions } from './interactions/interactions.js';
 import { createPRNG, type PRNG } from './prng.js';
@@ -43,8 +43,14 @@ export class SimulationEngine implements ISimulationEngine {
 
   private tick = 0;
   private nextAgentSeq = 1;
+  private nextMemorySeq = 1;
   private deathsStarvation = 0;
   private deathsAge = 0;
+  private birthsCount = 0;
+  private sharesCount = 0;
+  private theftsCount = 0;
+  private knowledgeLossesCount = 0;
+  private previousActiveSkills: string[] = [];
 
   constructor(config?: Partial<WorldConfig>) {
     this.config = { ...DEFAULT_WORLD_CONFIG, ...config };
@@ -80,6 +86,10 @@ export class SimulationEngine implements ISimulationEngine {
     return `agent_${this.nextAgentSeq++}`;
   };
 
+  private nextMemoryId = (): string => {
+    return `mem_${this.nextMemorySeq++}`;
+  };
+
   private spawnInitialFounders(): void {
     const candidates = this.world.tiles.filter(
       (t) =>
@@ -96,7 +106,6 @@ export class SimulationEngine implements ISimulationEngine {
       throw new Error('World generated with zero walkable tiles');
     }
 
-    // Spawn founders in a loose cluster so early interactions are possible
     const anchor = this.prng.pick(pool);
     const nearby = pool.filter(
       (t) => Math.abs(t.x - anchor.x) <= 6 && Math.abs(t.y - anchor.y) <= 6
@@ -105,14 +114,16 @@ export class SimulationEngine implements ISimulationEngine {
 
     for (let i = 0; i < this.config.initialFounders; i++) {
       const tile = this.prng.pick(spawnPool);
-      const ageYears = this.prng.nextInt(16, 26);
+      const ageYears = this.prng.nextInt(17, 25);
       const agent = createAgent(
         this.nextAgentId(),
         tile.x,
         tile.y,
         this.prng,
         ageYears,
-        this.ticksPerYear
+        this.ticksPerYear,
+        1,
+        []
       );
       tile.discovered = true;
       this.world.ledger.initialFood += agent.inventoryFood;
@@ -127,8 +138,14 @@ export class SimulationEngine implements ISimulationEngine {
       prngState: this.prng.getState(),
       nextAgentSeq: this.nextAgentSeq,
       nextEventSeq: this.history.nextEventSeq,
+      nextMemorySeq: this.nextMemorySeq,
       deathsStarvation: this.deathsStarvation,
       deathsAge: this.deathsAge,
+      birthsCount: this.birthsCount,
+      sharesCount: this.sharesCount,
+      theftsCount: this.theftsCount,
+      knowledgeLossesCount: this.knowledgeLossesCount,
+      previousActiveSkills: this.previousActiveSkills,
       world: this.world,
       agents: this.agents,
       eventsLength: this.history.events.length,
@@ -143,6 +160,11 @@ export class SimulationEngine implements ISimulationEngine {
       living.length > 0
         ? living.reduce((s, a) => s + a.health, 0) / living.length
         : 0;
+    const avgGeneration =
+      living.length > 0
+        ? living.reduce((s, a) => s + a.generation, 0) / living.length
+        : 0;
+    const activeKnowledgeTypes = getActiveKnowledgeTypes(this.agents);
 
     this.history.recordTelemetry({
       year: this.currentYear,
@@ -152,7 +174,12 @@ export class SimulationEngine implements ISimulationEngine {
       avgHealth: Number(avgHealth.toFixed(2)),
       deathsStarvation: this.deathsStarvation,
       deathsAge: this.deathsAge,
-      discoveriesCount: countDistinctLivingDiscoveries(this.agents),
+      discoveriesCount: activeKnowledgeTypes.length,
+      births: this.birthsCount,
+      avgGeneration: Number(avgGeneration.toFixed(2)),
+      activeKnowledgeTypes,
+      sharesCount: this.sharesCount,
+      theftsCount: this.theftsCount,
     });
   }
 
@@ -174,7 +201,7 @@ export class SimulationEngine implements ISimulationEngine {
     // Layer 1: Ecology
     stepWorldEcology(this.world, season);
 
-    // Layer 2: Agent biology & Utility AI
+    // Layer 2: Agent biology, bounded memory & Utility AI
     for (const agent of this.agents) {
       if (!agent.alive) continue;
       const outcome = stepAgentBiologyAndUtility(
@@ -183,7 +210,8 @@ export class SimulationEngine implements ISimulationEngine {
         season,
         this.tick,
         this.ticksPerYear,
-        this.prng
+        this.prng,
+        this.nextMemoryId
       );
 
       if (outcome.discovery) {
@@ -201,7 +229,7 @@ export class SimulationEngine implements ISimulationEngine {
 
       if (outcome.died) {
         if (outcome.died.cause === 'starvation') this.deathsStarvation += 1;
-        if (outcome.died.cause === 'age') this.deathsAge += 1;
+        if (outcome.died.cause === 'old_age') this.deathsAge += 1;
 
         this.history.recordEvent({
           tick: this.tick,
@@ -211,27 +239,29 @@ export class SimulationEngine implements ISimulationEngine {
           actorIds: [agent.id],
           location: { x: agent.x, y: agent.y },
           summary: `${agent.id} died (${outcome.died.cause})`,
-          cause:
-            outcome.died.cause === 'starvation'
-              ? `Starvation: hunger=${agent.hunger.toFixed(1)}, health=0`
-              : `Old age: ${(agent.ageTicks / this.ticksPerYear).toFixed(1)} years`,
+          cause: outcome.died.cause,
         });
       }
     }
 
-    // Layer 3: Local interactions (sharing, teaching, conflict, reproduction)
+    // Layer 3: Directed social graphs, sharing, theft, teaching, reproduction
     const interactionEvents = resolveLocalInteractions(
       this.agents,
-      this.world.width,
-      this.world.ledger,
+      this.world,
+      this.tick,
       this.prng,
       this.nextAgentId,
+      this.nextMemoryId,
       this.ticksPerYear
     );
     for (const evt of interactionEvents) {
       if (evt.newborn) {
         this.agents.push(evt.newborn);
+        this.birthsCount += 1;
       }
+      if (evt.type === 'trade') this.sharesCount += 1;
+      if (evt.type === 'conflict') this.theftsCount += 1;
+
       this.history.recordEvent({
         tick: this.tick,
         year,
@@ -243,6 +273,15 @@ export class SimulationEngine implements ISimulationEngine {
         cause: evt.cause,
       });
     }
+
+    // Track knowledge mortality events (skills that vanish from all living agents)
+    const currentSkills = getActiveKnowledgeTypes(this.agents);
+    for (const prevSkill of this.previousActiveSkills) {
+      if (!currentSkills.includes(prevSkill)) {
+        this.knowledgeLossesCount += 1;
+      }
+    }
+    this.previousActiveSkills = currentSkills;
 
     // Seasonal telemetry & annual keyframe
     if (season !== prevSeason) {
@@ -291,14 +330,19 @@ export class SimulationEngine implements ISimulationEngine {
     this.prng.setState(frame.prngState);
     this.nextAgentSeq = frame.nextAgentSeq;
     this.history.nextEventSeq = frame.nextEventSeq;
+    this.nextMemorySeq = frame.nextMemorySeq;
     this.deathsStarvation = frame.deathsStarvation;
     this.deathsAge = frame.deathsAge;
+    this.birthsCount = frame.birthsCount;
+    this.sharesCount = frame.sharesCount;
+    this.theftsCount = frame.theftsCount;
+    this.knowledgeLossesCount = frame.knowledgeLossesCount;
+    this.previousActiveSkills = [...frame.previousActiveSkills];
     this.world = cloneWorldState(frame.world);
     this.agents = cloneAgents(frame.agents);
     this.history.events.length = frame.eventsLength;
     this.history.telemetry.length = frame.telemetryLength;
 
-    // Discard future keyframes beyond the rewound year
     for (const ky of this.history.keyframes.keys()) {
       if (ky > year) {
         this.history.keyframes.delete(ky);
@@ -318,7 +362,10 @@ export class SimulationEngine implements ISimulationEngine {
     const loc =
       living.length > 0
         ? { x: living[0]!.x, y: living[0]!.y }
-        : { x: Math.floor(this.world.width / 2), y: Math.floor(this.world.height / 2) };
+        : {
+            x: Math.floor(this.world.width / 2),
+            y: Math.floor(this.world.height / 2),
+          };
 
     this.history.recordEvent({
       tick: this.tick,
@@ -337,7 +384,7 @@ export class SimulationEngine implements ISimulationEngine {
   }
 
   /**
-   * Internal conservation readout for invariant verification.
+   * Internal conservation & telemetry helpers for invariant verification.
    */
   public getResourceConservationTotals(): {
     ledger: ResourceLedger;
@@ -351,5 +398,13 @@ export class SimulationEngine implements ISimulationEngine {
       worldFood,
       agentFood,
     };
+  }
+
+  public getKnowledgeLossesCount(): number {
+    return this.knowledgeLossesCount;
+  }
+
+  public getInternalAgents(): AgentState[] {
+    return this.agents;
   }
 }

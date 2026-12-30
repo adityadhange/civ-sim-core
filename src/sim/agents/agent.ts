@@ -1,32 +1,38 @@
 import type { AgentSnapshot, Season } from '../contract.js';
 import type { PRNG } from '../prng.js';
 import { getTile, isWalkableBiome, type TileState, type WorldState } from '../world/world.js';
+import {
+  decayMemories,
+  findStrongestResourceMemory,
+  hasRecentHazardAt,
+  recordMemory,
+  type MemoryEntry,
+} from './memory.js';
 
 export const PERCEPTION_RADIUS = 4;
-export const MAX_MEMORY_SITES = 6;
-export const MAX_INVENTORY_FOOD = 6;
+export const BASE_MAX_INVENTORY_FOOD = 5.5;
+export const MAX_TRUST_PEERS = 40;
 
-export interface MemorySite {
-  x: number;
-  y: number;
-  foodEstimate: number;
-  lastSeenTick: number;
-}
+export const SKILL_RIVER_FORAGING = 'river_foraging';
+export const SKILL_WINTER_CACHING = 'winter_caching';
+export const SKILL_COASTAL_SCOUTING = 'coastal_scouting';
 
 export interface AgentState {
   id: string;
   x: number;
   y: number;
   ageTicks: number;
-  maxAgeYears: number;
+  generation: number;
+  parentIds: string[];
+  lastBirthTick: number;
   alive: boolean;
   hunger: number; // 0..100
   health: number; // 0..100
   energy: number; // 0..100
   currentAction: string;
   inventoryFood: number;
-  reputation: number; // 0..1
-  trustByAgent: Record<string, number>; // 0..1
+  reputation: number; // [-1, 1]
+  trust: Record<string, number>; // [-1, 1], max 40 peers
   traits: {
     curiosity: number;
     cooperation: number;
@@ -34,9 +40,8 @@ export interface AgentState {
     riskTolerance: number;
   };
   knownDiscoveries: string[];
-  memorySites: MemorySite[];
-  reproductionCooldown: number;
-  deathCause?: 'starvation' | 'age' | 'conflict';
+  memories: MemoryEntry[];
+  deathCause?: 'starvation' | 'old_age' | 'conflict';
 }
 
 export function clamp(val: number, min: number, max: number): number {
@@ -44,28 +49,74 @@ export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
 
+export function getMaxInventoryFood(agent: Pick<AgentState, 'knownDiscoveries'>): number {
+  return (
+    BASE_MAX_INVENTORY_FOOD +
+    (agent.knownDiscoveries.includes(SKILL_WINTER_CACHING) ? 2.0 : 0)
+  );
+}
+
+export function setPeerTrust(
+  agent: AgentState,
+  peerId: string,
+  newValue: number,
+  aliveSet?: ReadonlySet<string>
+): void {
+  const clamped = clamp(newValue, -1, 1);
+  if (!(peerId in agent.trust) && Object.keys(agent.trust).length >= MAX_TRUST_PEERS) {
+    let victimKey: string | null = null;
+    let lowestScore = Infinity;
+    for (const [k, v] of Object.entries(agent.trust)) {
+      const deadPenalty = aliveSet && !aliveSet.has(k) ? -10 : 0;
+      const score = deadPenalty + Math.abs(v);
+      if (score < lowestScore) {
+        lowestScore = score;
+        victimKey = k;
+      }
+    }
+    if (victimKey !== null) {
+      delete agent.trust[victimKey];
+    }
+  }
+  agent.trust[peerId] = clamped;
+}
+
+export function adjustPeerTrust(
+  agent: AgentState,
+  peerId: string,
+  delta: number,
+  aliveSet?: ReadonlySet<string>
+): void {
+  const current = agent.trust[peerId] ?? 0;
+  setPeerTrust(agent, peerId, current + delta, aliveSet);
+}
+
 export function createAgent(
   id: string,
   x: number,
   y: number,
   prng: PRNG,
-  ageYears = 16,
-  ticksPerYear = 360
+  ageYears = 18,
+  ticksPerYear = 360,
+  generation = 1,
+  parentIds: string[] = []
 ): AgentState {
   return {
     id,
     x,
     y,
     ageTicks: Math.round(ageYears * ticksPerYear),
-    maxAgeYears: prng.nextFloat(52, 76),
+    generation,
+    parentIds,
+    lastBirthTick: -ticksPerYear * 2,
     alive: true,
     hunger: prng.nextFloat(10, 25),
     health: prng.nextFloat(85, 100),
     energy: prng.nextFloat(75, 100),
     currentAction: 'idle',
-    inventoryFood: prng.nextFloat(3.5, 6.0),
-    reputation: 0.5,
-    trustByAgent: {},
+    inventoryFood: prng.nextFloat(3.5, 5.5),
+    reputation: 0,
+    trust: {},
     traits: {
       curiosity: prng.nextFloat(0.15, 0.95),
       cooperation: prng.nextFloat(0.15, 0.95),
@@ -73,8 +124,7 @@ export function createAgent(
       riskTolerance: prng.nextFloat(0.1, 0.9),
     },
     knownDiscoveries: [],
-    memorySites: [],
-    reproductionCooldown: 0,
+    memories: [],
   };
 }
 
@@ -97,14 +147,32 @@ export function toAgentSnapshot(agent: AgentState, ticksPerYear: number): AgentS
       riskTolerance: Number(agent.traits.riskTolerance.toFixed(3)),
     },
     knownDiscoveries: [...agent.knownDiscoveries],
+    generation: agent.generation,
+    parentIds: [...agent.parentIds],
+    reputation: Number(agent.reputation.toFixed(3)),
+    memoryCount: agent.memories.length,
   };
 }
 
+export function getAgentPerceptionRadius(
+  world: WorldState,
+  agent: AgentState
+): number {
+  const currentTile = getTile(world, agent.x, agent.y);
+  const coastBonus =
+    currentTile?.biome === 'coast' &&
+    agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING)
+      ? 1
+      : 0;
+  return PERCEPTION_RADIUS + coastBonus;
+}
+
 export function perceiveLocalTiles(world: WorldState, agent: AgentState): TileState[] {
+  const radius = getAgentPerceptionRadius(world, agent);
   const visible: TileState[] = [];
-  for (let dy = -PERCEPTION_RADIUS; dy <= PERCEPTION_RADIUS; dy++) {
-    for (let dx = -PERCEPTION_RADIUS; dx <= PERCEPTION_RADIUS; dx++) {
-      if (dx * dx + dy * dy > PERCEPTION_RADIUS * PERCEPTION_RADIUS) continue;
+  for (let dy = -radius; dy <= radius; dy++) {
+    for (let dx = -radius; dx <= radius; dx++) {
+      if (dx * dx + dy * dy > radius * radius) continue;
       const tile = getTile(world, agent.x + dx, agent.y + dy);
       if (tile) {
         tile.discovered = true;
@@ -115,33 +183,30 @@ export function perceiveLocalTiles(world: WorldState, agent: AgentState): TileSt
   return visible;
 }
 
-export function updateAgentMemory(
+export function updateAgentMemoryFromPerception(
   agent: AgentState,
   visibleTiles: TileState[],
-  tick: number
+  tick: number,
+  nextMemoryId: () => string
 ): void {
-  // Decay existing memories and remove stale entries
-  agent.memorySites = agent.memorySites.filter((m) => tick - m.lastSeenTick < 360);
-
-  for (const tile of visibleTiles) {
-    if (!isWalkableBiome(tile.biome) || tile.foodStock < 2) continue;
-    const existing = agent.memorySites.find((m) => m.x === tile.x && m.y === tile.y);
-    if (existing) {
-      existing.foodEstimate = tile.foodStock;
-      existing.lastSeenTick = tick;
-    } else {
-      agent.memorySites.push({
-        x: tile.x,
-        y: tile.y,
-        foodEstimate: tile.foodStock,
-        lastSeenTick: tick,
-      });
-    }
+  if (tick % 5 === 0) {
+    agent.memories = decayMemories(agent.memories);
   }
 
-  if (agent.memorySites.length > MAX_MEMORY_SITES) {
-    agent.memorySites.sort((a, b) => b.foodEstimate - a.foodEstimate);
-    agent.memorySites.length = MAX_MEMORY_SITES;
+  for (const tile of visibleTiles) {
+    if (!isWalkableBiome(tile.biome) || tile.foodStock < 2.5) continue;
+    const valence = clamp(tile.foodStock / Math.max(1, tile.maxFoodStock), 0.1, 1);
+    recordMemory(
+      agent.memories,
+      {
+        kind: 'resource_site',
+        tick,
+        x: tile.x,
+        y: tile.y,
+        valence,
+      },
+      nextMemoryId
+    );
   }
 }
 
@@ -160,22 +225,29 @@ function stepToward(
   if (dy !== 0) candidates.push({ x: agent.x, y: agent.y + dy });
   if (dx !== 0 && dy !== 0) candidates.push({ x: agent.x + dx, y: agent.y + dy });
 
+  const starving = agent.hunger >= 75;
   for (const c of candidates) {
     const t = getTile(world, c.x, c.y);
     if (t && isWalkableBiome(t.biome)) {
+      if (!starving && hasRecentHazardAt(agent.memories, c.x, c.y)) {
+        continue;
+      }
       agent.x = c.x;
       agent.y = c.y;
       return true;
     }
   }
 
-  // Fallback: try any adjacent walkable tile
   const neighbors: TileState[] = [];
   for (let oy = -1; oy <= 1; oy++) {
     for (let ox = -1; ox <= 1; ox++) {
       if (ox === 0 && oy === 0) continue;
       const t = getTile(world, agent.x + ox, agent.y + oy);
-      if (t && isWalkableBiome(t.biome)) neighbors.push(t);
+      if (t && isWalkableBiome(t.biome)) {
+        if (starving || !hasRecentHazardAt(agent.memories, t.x, t.y)) {
+          neighbors.push(t);
+        }
+      }
     }
   }
   if (neighbors.length > 0) {
@@ -189,7 +261,7 @@ function stepToward(
 
 export interface AgentTickOutcome {
   discovery?: { name: string; cause: string };
-  died?: { cause: 'starvation' | 'age' | 'conflict' };
+  died?: { cause: 'starvation' | 'old_age' | 'conflict' };
 }
 
 export function stepAgentBiologyAndUtility(
@@ -198,66 +270,64 @@ export function stepAgentBiologyAndUtility(
   season: Season,
   tick: number,
   ticksPerYear: number,
-  prng: PRNG
+  prng: PRNG,
+  nextMemoryId: () => string
 ): AgentTickOutcome {
   const outcome: AgentTickOutcome = {};
   if (!agent.alive) return outcome;
 
   agent.ageTicks += 1;
-  if (agent.reproductionCooldown > 0) {
-    agent.reproductionCooldown -= 1;
-  }
+  const maxInv = getMaxInventoryFood(agent);
 
   // Winter increases metabolic cost
-  const winterPenalty = season === 'winter' ? 2.95 : 1.0;
-  const shelterBonus = agent.knownDiscoveries.includes('shelter_craft') ? 0.68 : 1.0;
-
-  agent.hunger = clamp(agent.hunger + 0.85 * winterPenalty * shelterBonus, 0, 100);
+  const winterPenalty = season === 'winter' ? 2.75 : 1.0;
+  agent.hunger = clamp(agent.hunger + 0.85 * winterPenalty, 0, 100);
   agent.energy = clamp(agent.energy - 0.3, 0, 100);
 
-  // Food preservation slows inventory spoilage; otherwise tiny natural decay
+  // winter_caching halves carried-food spoilage
   if (agent.inventoryFood > 0) {
-    const spoilageRate = agent.knownDiscoveries.includes('food_preservation')
-      ? 0.0005
+    const spoilageRate = agent.knownDiscoveries.includes(SKILL_WINTER_CACHING)
+      ? 0.00125
       : 0.0025;
     const spoiled = Math.min(agent.inventoryFood, agent.inventoryFood * spoilageRate);
-    agent.inventoryFood = clamp(agent.inventoryFood - spoiled, 0, MAX_INVENTORY_FOOD);
+    agent.inventoryFood = clamp(agent.inventoryFood - spoiled, 0, maxInv);
     world.ledger.decayedFood += spoiled;
   }
 
-  // Perceive local surroundings & update bounded memory
+  // Perceive local surroundings & update bounded decaying memory
   const visibleTiles = perceiveLocalTiles(world, agent);
-  updateAgentMemory(agent, visibleTiles, tick);
+  updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId);
   const currentTile = getTile(world, agent.x, agent.y);
 
   // Utility AI scoring
   const eatScore =
-    agent.inventoryFood > 0.2
-      ? (agent.hunger / 100) * 1.45
-      : 0;
+    agent.inventoryFood > 0.2 ? (agent.hunger / 100) * 1.45 : 0;
   const restScore =
     ((100 - agent.energy) / 100) * 1.15 + (agent.health < 60 ? 0.25 : 0);
   const forageHereScore =
-    currentTile && currentTile.foodStock > 0.3 && agent.inventoryFood < MAX_INVENTORY_FOOD
+    currentTile && currentTile.foodStock > 0.3 && agent.inventoryFood < maxInv
       ? Math.min(1, currentTile.foodStock / 10) *
-        (0.5 + (1 - agent.inventoryFood / MAX_INVENTORY_FOOD) * 0.7)
+        (0.5 + (1 - agent.inventoryFood / maxInv) * 0.7)
       : 0;
   const moveScore =
     0.35 +
     (currentTile && currentTile.foodStock < 1.5 ? 0.5 : 0) +
     agent.traits.curiosity * 0.25;
 
-  // Execute highest-utility action
-  if (eatScore >= restScore && eatScore >= forageHereScore && eatScore >= moveScore && eatScore > 0.25) {
+  if (
+    eatScore >= restScore &&
+    eatScore >= forageHereScore &&
+    eatScore >= moveScore &&
+    eatScore > 0.25
+  ) {
     agent.currentAction = 'eat';
     const needed = Math.min(agent.inventoryFood, (agent.hunger / 100) * 2.2 + 0.5);
     const consumed = clamp(needed, 0, agent.inventoryFood);
-    agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, MAX_INVENTORY_FOOD);
+    agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, maxInv);
     world.ledger.consumedFood += consumed;
     agent.hunger = clamp(agent.hunger - consumed * 20, 0, 100);
     if (agent.hunger < 40) {
-      const healBoost = agent.knownDiscoveries.includes('herbal_remedy') ? 0.8 : 0.4;
-      agent.health = clamp(agent.health + healBoost, 0, 100);
+      agent.health = clamp(agent.health + 0.4, 0, 100);
     }
   } else if (restScore >= forageHereScore && restScore >= moveScore && agent.energy < 85) {
     agent.currentAction = 'rest';
@@ -267,24 +337,29 @@ export function stepAgentBiologyAndUtility(
     }
   } else if (forageHereScore >= moveScore && currentTile && currentTile.foodStock > 0.1) {
     agent.currentAction = 'forage';
-    const toolBonus = agent.knownDiscoveries.includes('foraging_tools') ? 1.35 : 1.0;
+    const riverBonus =
+      currentTile.biome === 'river_valley' &&
+      agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING)
+        ? 1.25
+        : 1.0;
     const winterForage = season === 'winter' ? 0.04 : 1.0;
-    const capacity = MAX_INVENTORY_FOOD - agent.inventoryFood;
-    const amount = Math.min(capacity, currentTile.foodStock, 0.55 * toolBonus * winterForage);
+    const capacity = maxInv - agent.inventoryFood;
+    const amount = Math.min(capacity, currentTile.foodStock, 0.55 * riverBonus * winterForage);
     if (amount > 0) {
       currentTile.foodStock -= amount;
-      agent.inventoryFood = clamp(agent.inventoryFood + amount, 0, MAX_INVENTORY_FOOD);
+      agent.inventoryFood = clamp(agent.inventoryFood + amount, 0, maxInv);
       agent.energy = clamp(agent.energy - 0.35, 0, 100);
     }
   } else {
     agent.currentAction = 'explore';
-    // Choose best visible food tile or remembered site, else random walkable neighbor
     let target: { x: number; y: number } | null = null;
     let bestScore = -1;
+    const starving = agent.hunger >= 75;
 
     for (const tile of visibleTiles) {
       if (!isWalkableBiome(tile.biome)) continue;
       if (tile.x === agent.x && tile.y === agent.y) continue;
+      if (!starving && hasRecentHazardAt(agent.memories, tile.x, tile.y)) continue;
       const dist = Math.abs(tile.x - agent.x) + Math.abs(tile.y - agent.y);
       const score = tile.foodStock / Math.max(1, dist);
       if (score > bestScore && tile.foodStock > 0.8) {
@@ -293,9 +368,11 @@ export function stepAgentBiologyAndUtility(
       }
     }
 
-    if (!target && agent.memorySites.length > 0) {
-      const mem = agent.memorySites[0]!;
-      target = { x: mem.x, y: mem.y };
+    if (!target) {
+      const mem = findStrongestResourceMemory(agent.memories);
+      if (mem) {
+        target = { x: mem.x, y: mem.y };
+      }
     }
 
     if (target) {
@@ -305,70 +382,88 @@ export function stepAgentBiologyAndUtility(
       const ry = agent.y + prng.nextInt(-2, 3);
       stepToward(world, agent, rx, ry, prng);
     }
-    agent.energy = clamp(agent.energy - 0.45, 0, 100);
+
+    const postTile = getTile(world, agent.x, agent.y);
+    const coastCost =
+      postTile?.biome === 'coast' &&
+      agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING)
+        ? 0.22
+        : 0.45;
+    agent.energy = clamp(agent.energy - coastCost, 0, 100);
   }
 
   // Emergency auto-eat if critically hungry and carrying food
   if (agent.hunger >= 78 && agent.inventoryFood > 0.1) {
     const consumed = Math.min(agent.inventoryFood, 1.5);
-    agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, MAX_INVENTORY_FOOD);
+    agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, maxInv);
     world.ledger.consumedFood += consumed;
     agent.hunger = clamp(agent.hunger - consumed * 20, 0, 100);
   }
 
-  // Organic discovery chance driven by curiosity & local activity (no top-down unlocks)
-  if (agent.knownDiscoveries.length < 4 && prng.chance(0.0018 * agent.traits.curiosity)) {
-    const candidates = [
-      {
-        name: 'foraging_tools',
-        cause: `Agent ${agent.id} improvised foraging tools while ${agent.currentAction} in ${currentTile?.biome ?? 'wild'}`,
-      },
-      {
-        name: 'food_preservation',
-        cause: `Agent ${agent.id} discovered food preservation under seasonal scarcity`,
-      },
-      {
-        name: 'shelter_craft',
-        cause: `Agent ${agent.id} crafted windbreak shelter in ${currentTile?.biome ?? 'wild'}`,
-      },
-      {
-        name: 'herbal_remedy',
-        cause: `Agent ${agent.id} identified medicinal herbs while foraging`,
-      },
-    ].filter((c) => !agent.knownDiscoveries.includes(c.name));
-
-    if (candidates.length > 0) {
-      const chosen = prng.pick(candidates);
-      agent.knownDiscoveries.push(chosen.name);
-      outcome.discovery = chosen;
-    }
+  // Independent skill discovery (strictly per-agent, no global unlocks)
+  const tileAfter = getTile(world, agent.x, agent.y);
+  if (
+    agent.currentAction === 'forage' &&
+    tileAfter?.biome === 'river_valley' &&
+    !agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING) &&
+    prng.chance(0.004 * agent.traits.curiosity)
+  ) {
+    agent.knownDiscoveries.push(SKILL_RIVER_FORAGING);
+    outcome.discovery = { name: SKILL_RIVER_FORAGING, cause: 'experimentation' };
+  } else if (
+    (season === 'autumn' || season === 'winter') &&
+    agent.inventoryFood >= 2.5 &&
+    !agent.knownDiscoveries.includes(SKILL_WINTER_CACHING) &&
+    prng.chance(0.003 * agent.traits.curiosity)
+  ) {
+    agent.knownDiscoveries.push(SKILL_WINTER_CACHING);
+    outcome.discovery = { name: SKILL_WINTER_CACHING, cause: 'experimentation' };
+  } else if (
+    agent.currentAction === 'explore' &&
+    tileAfter?.biome === 'coast' &&
+    !agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING) &&
+    prng.chance(0.004 * agent.traits.curiosity)
+  ) {
+    agent.knownDiscoveries.push(SKILL_COASTAL_SCOUTING);
+    outcome.discovery = { name: SKILL_COASTAL_SCOUTING, cause: 'experimentation' };
   }
 
-  // Starvation, winter exposure, & old-age mortality
+  // Starvation & winter exposure hazard
   if (agent.hunger >= 95) {
     agent.health = clamp(agent.health - 5.2, 0, 100);
+    recordMemory(
+      agent.memories,
+      { kind: 'hazard', tick, x: agent.x, y: agent.y, valence: -0.9 },
+      nextMemoryId
+    );
   } else if (agent.hunger >= 75) {
     agent.health = clamp(agent.health - 2.2, 0, 100);
   }
-  if (season === 'winter' && !agent.knownDiscoveries.includes('shelter_craft') && agent.hunger > 50) {
+  if (season === 'winter' && agent.hunger > 50) {
     agent.health = clamp(agent.health - 1.25, 0, 100);
-  }
-
-  const ageYears = agent.ageTicks / ticksPerYear;
-  if (ageYears > agent.maxAgeYears) {
-    agent.health = clamp(agent.health - 1.5, 0, 100);
-    if (agent.health <= 0) {
-      agent.alive = false;
-      agent.deathCause = 'age';
-      outcome.died = { cause: 'age' };
-      return outcome;
-    }
   }
 
   if (agent.health <= 0) {
     agent.alive = false;
     agent.deathCause = 'starvation';
     outcome.died = { cause: 'starvation' };
+    return outcome;
+  }
+
+  // Smooth per-year age mortality after ageYears >= 50 (increasing sharply past 65)
+  const ageYears = agent.ageTicks / ticksPerYear;
+  if (ageYears >= 50) {
+    const annualProb =
+      ageYears >= 65
+        ? clamp(0.12 + (ageYears - 65) * 0.06, 0.12, 0.85)
+        : clamp(0.015 + (ageYears - 50) * 0.006, 0.015, 0.11);
+    const perTickProb = 1 - Math.pow(1 - annualProb, 1 / ticksPerYear);
+    if (prng.chance(perTickProb)) {
+      agent.alive = false;
+      agent.health = 0;
+      agent.deathCause = 'old_age';
+      outcome.died = { cause: 'old_age' };
+    }
   }
 
   return outcome;

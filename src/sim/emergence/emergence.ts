@@ -8,7 +8,7 @@ export interface DerivedSettlement {
 }
 
 /**
- * Layer 4: Purely derived readouts of emergent spatial clusters and shared discoveries.
+ * Layer 4: Purely derived readouts of emergent spatial clusters and living knowledge.
  * Never mutates simulation rules or unlocks top-down capabilities.
  */
 export function deriveSettlementClusters(agents: AgentState[]): DerivedSettlement[] {
@@ -46,7 +46,7 @@ export function deriveSettlementClusters(agents: AgentState[]): DerivedSettlemen
   return clusters;
 }
 
-export function countDistinctLivingDiscoveries(agents: AgentState[]): number {
+export function getActiveKnowledgeTypes(agents: readonly AgentState[]): string[] {
   const known = new Set<string>();
   for (const agent of agents) {
     if (!agent.alive) continue;
@@ -54,5 +54,9 @@ export function countDistinctLivingDiscoveries(agents: AgentState[]): number {
       known.add(d);
     }
   }
-  return known.size;
+  return Array.from(known).sort();
+}
+
+export function countDistinctLivingDiscoveries(agents: readonly AgentState[]): number {
+  return getActiveKnowledgeTypes(agents).length;
 }
