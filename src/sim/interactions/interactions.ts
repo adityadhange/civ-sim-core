@@ -7,9 +7,15 @@ import {
   type AgentState,
 } from '../agents/agent.js';
 import { recordMemory } from '../agents/memory.js';
+import {
+  createEmptyActionCounts,
+  createEmptyUsedSkills,
+  createInitialSkills,
+} from '../agents/skills.js';
 import type { Season } from '../contract.js';
 import type { PRNG } from '../prng.js';
 import { getTile, type WorldState } from '../world/world.js';
+import { tryExecuteBilateralBarter } from './barter.js';
 
 export interface InteractionEventData {
   type: 'trade' | 'conflict' | 'discovery' | 'birth';
@@ -18,6 +24,7 @@ export interface InteractionEventData {
   summary: string;
   cause: string;
   newborn?: AgentState;
+  isBarter?: boolean;
 }
 
 export function computeLocalReputation(
@@ -108,66 +115,98 @@ export function resolveLocalInteractions(
           if (seenPairs.has(pairKey)) continue;
           seenPairs.add(pairKey);
 
-          // 1. Share Food (directed utility scaled by cooperation and trust)
-          const tryShare = (giver: AgentState, receiver: AgentState): boolean => {
-            if (giver.inventoryFood < 2 || receiver.hunger < 55) return false;
-            const utility = computeShareUtility(giver, receiver.id);
-            if (utility <= 0.28 || !prng.chance(clamp(utility, 0.05, 0.9))) return false;
-
-            const receiverCap = getMaxInventoryFood(receiver) - receiver.inventoryFood;
-            const transfer = Math.min(receiverCap, giver.inventoryFood - 1.0, 2.0);
-            if (transfer <= 0.1) return false;
-
-            giver.inventoryFood = clamp(
-              giver.inventoryFood - transfer,
-              0,
-              getMaxInventoryFood(giver)
-            );
-            receiver.inventoryFood = clamp(
-              receiver.inventoryFood + transfer,
-              0,
-              getMaxInventoryFood(receiver)
-            );
-            adjustPeerTrust(receiver, giver.id, 0.25, aliveSet);
-            adjustPeerTrust(giver, receiver.id, 0.08, aliveSet);
-
+          // 0. Bilateral Barter via subjective marginal utility (no global price table)
+          const barter = tryExecuteBilateralBarter(a, b, season);
+          if (barter) {
+            adjustPeerTrust(a, b.id, 0.12, aliveSet);
+            adjustPeerTrust(b, a.id, 0.12, aliveSet);
             recordMemory(
-              receiver.memories,
+              a.memories,
               {
                 kind: 'social_event',
                 tick,
-                x: receiver.x,
-                y: receiver.y,
-                subjectId: giver.id,
-                valence: 0.75,
+                x: a.x,
+                y: a.y,
+                subjectId: b.id,
+                valence: 0.55,
               },
               nextMemoryId
             );
             recordMemory(
-              giver.memories,
+              b.memories,
               {
                 kind: 'social_event',
                 tick,
-                x: giver.x,
-                y: giver.y,
-                subjectId: receiver.id,
-                valence: 0.4,
+                x: b.x,
+                y: b.y,
+                subjectId: a.id,
+                valence: 0.55,
               },
               nextMemoryId
             );
-
             events.push({
               type: 'trade',
-              actorIds: [giver.id, receiver.id],
-              location: { x: giver.x, y: giver.y },
-              summary: `${giver.id} shared ${transfer.toFixed(2)} food with ${receiver.id}`,
-              cause: `Cooperative sharing (utility=${utility.toFixed(2)}, trust=${(giver.trust[receiver.id] ?? 0).toFixed(2)})`,
+              isBarter: true,
+              actorIds: [a.id, b.id],
+              location: { x: a.x, y: a.y },
+              summary: `${a.id} traded ${barter.qtyA} ${barter.giveA} for ${barter.qtyB} ${barter.giveB} with ${b.id}`,
+              cause: `bilateral_barter: ${a.id}(+${barter.gainA.toFixed(2)}) ${b.id}(+${barter.gainB.toFixed(2)})`,
             });
-            return true;
-          };
+          } else {
+            // 1. Share Food (directed utility scaled by cooperation and trust)
+            const tryShare = (giver: AgentState, receiver: AgentState): boolean => {
+              if (giver.inventoryFood < 2 || receiver.hunger < 55) return false;
+              const utility = computeShareUtility(giver, receiver.id);
+              if (utility <= 0.28 || !prng.chance(clamp(utility, 0.05, 0.9))) return false;
 
-          if (!tryShare(a, b)) {
-            tryShare(b, a);
+              const receiverCap = Math.max(0, getMaxInventoryFood(receiver) - receiver.inventoryFood);
+              const transfer = Math.min(receiverCap, giver.inventoryFood - 1.0, 2.0);
+              if (transfer <= 0.1) return false;
+
+              giver.inventoryFood -= transfer;
+              receiver.inventoryFood += transfer;
+              adjustPeerTrust(receiver, giver.id, 0.25, aliveSet);
+              adjustPeerTrust(giver, receiver.id, 0.08, aliveSet);
+
+              recordMemory(
+                receiver.memories,
+                {
+                  kind: 'social_event',
+                  tick,
+                  x: receiver.x,
+                  y: receiver.y,
+                  subjectId: giver.id,
+                  valence: 0.75,
+                },
+                nextMemoryId
+              );
+              recordMemory(
+                giver.memories,
+                {
+                  kind: 'social_event',
+                  tick,
+                  x: giver.x,
+                  y: giver.y,
+                  subjectId: receiver.id,
+                  valence: 0.4,
+                },
+                nextMemoryId
+              );
+
+              events.push({
+                type: 'trade',
+                isBarter: false,
+                actorIds: [giver.id, receiver.id],
+                location: { x: giver.x, y: giver.y },
+                summary: `${giver.id} shared ${transfer.toFixed(2)} food with ${receiver.id}`,
+                cause: `Cooperative sharing (utility=${utility.toFixed(2)}, trust=${(giver.trust[receiver.id] ?? 0).toFixed(2)})`,
+              });
+              return true;
+            };
+
+            if (!tryShare(a, b)) {
+              tryShare(b, a);
+            }
           }
 
           // 2. Steal Food (hunger >= 65, low inventory, scarce tile or winter, neighbor carries food)
@@ -187,20 +226,12 @@ export function resolveLocalInteractions(
               return false;
             }
 
-            const thiefCap = getMaxInventoryFood(thief) - thief.inventoryFood;
+            const thiefCap = Math.max(0, getMaxInventoryFood(thief) - thief.inventoryFood);
             const stolen = Math.min(thiefCap, victim.inventoryFood * 0.45, 2.0);
             if (stolen <= 0.1) return false;
 
-            victim.inventoryFood = clamp(
-              victim.inventoryFood - stolen,
-              0,
-              getMaxInventoryFood(victim)
-            );
-            thief.inventoryFood = clamp(
-              thief.inventoryFood + stolen,
-              0,
-              getMaxInventoryFood(thief)
-            );
+            victim.inventoryFood -= stolen;
+            thief.inventoryFood += stolen;
             victim.health = clamp(victim.health - 5, 0, 100);
             adjustPeerTrust(victim, thief.id, -0.6, aliveSet);
 
@@ -229,24 +260,31 @@ export function resolveLocalInteractions(
             );
 
             // Nearby witnesses within perception radius drop trust in thief (-0.30)
-            for (const witness of living) {
-              if (witness.id === thief.id || witness.id === victim.id) continue;
-              const wDist =
-                Math.abs(witness.x - thief.x) + Math.abs(witness.y - thief.y);
-              if (wDist <= PERCEPTION_RADIUS) {
-                adjustPeerTrust(witness, thief.id, -0.3, aliveSet);
-                recordMemory(
-                  witness.memories,
-                  {
-                    kind: 'social_event',
-                    tick,
-                    x: thief.x,
-                    y: thief.y,
-                    subjectId: thief.id,
-                    valence: -0.6,
-                  },
-                  nextMemoryId
-                );
+            for (let wdy = -PERCEPTION_RADIUS; wdy <= PERCEPTION_RADIUS; wdy++) {
+              for (let wdx = -PERCEPTION_RADIUS; wdx <= PERCEPTION_RADIUS; wdx++) {
+                const wx = thief.x + wdx;
+                const wy = thief.y + wdy;
+                if (wx < 0 || wx >= world.width || wy < 0 || wy >= world.height) continue;
+                const wDist = Math.abs(wdx) + Math.abs(wdy);
+                if (wDist > PERCEPTION_RADIUS) continue;
+                const bucket = buckets.get(wy * world.width + wx);
+                if (!bucket) continue;
+                for (const witness of bucket) {
+                  if (witness.id === thief.id || witness.id === victim.id || !witness.alive) continue;
+                  adjustPeerTrust(witness, thief.id, -0.3, aliveSet);
+                  recordMemory(
+                    witness.memories,
+                    {
+                      kind: 'social_event',
+                      tick,
+                      x: thief.x,
+                      y: thief.y,
+                      subjectId: thief.id,
+                      valence: -0.6,
+                    },
+                    nextMemoryId
+                  );
+                }
               }
             }
 
@@ -308,7 +346,7 @@ export function resolveLocalInteractions(
           tryTeach(a, b);
           tryTeach(b, a);
 
-          // 5. Reproduction (no scripted population caps)
+          // 5. Reproduction (no scripted population caps; requires caloric surplus)
           const aAge = a.ageTicks / ticksPerYear;
           const bAge = b.ageTicks / ticksPerYear;
           const mutualTrust = Math.min(a.trust[b.id] ?? 0, b.trust[a.id] ?? 0);
@@ -323,23 +361,17 @@ export function resolveLocalInteractions(
             b.hunger <= 35 &&
             a.energy >= 40 &&
             b.energy >= 40 &&
+            a.inventoryFood >= 1.0 &&
+            b.inventoryFood >= 1.0 &&
             mutualTrust >= 0.25 &&
             tick - a.lastBirthTick >= ticksPerYear * 2 &&
             tick - b.lastBirthTick >= ticksPerYear * 2 &&
-            prng.chance(0.02)
+            prng.chance(0.016)
           ) {
             const contribA = Math.min(a.inventoryFood, 1.0);
             const contribB = Math.min(b.inventoryFood, 1.0);
-            a.inventoryFood = clamp(
-              a.inventoryFood - contribA,
-              0,
-              getMaxInventoryFood(a)
-            );
-            b.inventoryFood = clamp(
-              b.inventoryFood - contribB,
-              0,
-              getMaxInventoryFood(b)
-            );
+            a.inventoryFood -= contribA;
+            b.inventoryFood -= contribB;
             a.energy = clamp(a.energy - 25, 0, 100);
             b.energy = clamp(b.energy - 25, 0, 100);
             a.lastBirthTick = tick;
@@ -347,6 +379,32 @@ export function resolveLocalInteractions(
 
             const childId = nextAgentId();
             const childGen = Math.max(a.generation, b.generation) + 1;
+            const childTraits = {
+              curiosity: clamp(
+                (a.traits.curiosity + b.traits.curiosity) / 2 +
+                  prng.nextFloat(-0.08, 0.08),
+                0,
+                1
+              ),
+              cooperation: clamp(
+                (a.traits.cooperation + b.traits.cooperation) / 2 +
+                  prng.nextFloat(-0.08, 0.08),
+                0,
+                1
+              ),
+              aggression: clamp(
+                (a.traits.aggression + b.traits.aggression) / 2 +
+                  prng.nextFloat(-0.08, 0.08),
+                0,
+                1
+              ),
+              riskTolerance: clamp(
+                (a.traits.riskTolerance + b.traits.riskTolerance) / 2 +
+                  prng.nextFloat(-0.08, 0.08),
+                0,
+                1
+              ),
+            };
             const child: AgentState = {
               id: childId,
               x: a.x,
@@ -361,34 +419,15 @@ export function resolveLocalInteractions(
               energy: 90,
               currentAction: 'idle',
               inventoryFood: contribA + contribB,
+              inventoryWood: 0,
+              inventoryStone: 0,
+              tools: [],
               reputation: 0,
               trust: {},
-              traits: {
-                curiosity: clamp(
-                  (a.traits.curiosity + b.traits.curiosity) / 2 +
-                    prng.nextFloat(-0.08, 0.08),
-                  0,
-                  1
-                ),
-                cooperation: clamp(
-                  (a.traits.cooperation + b.traits.cooperation) / 2 +
-                    prng.nextFloat(-0.08, 0.08),
-                  0,
-                  1
-                ),
-                aggression: clamp(
-                  (a.traits.aggression + b.traits.aggression) / 2 +
-                    prng.nextFloat(-0.08, 0.08),
-                  0,
-                  1
-                ),
-                riskTolerance: clamp(
-                  (a.traits.riskTolerance + b.traits.riskTolerance) / 2 +
-                    prng.nextFloat(-0.08, 0.08),
-                  0,
-                  1
-                ),
-              },
+              traits: childTraits,
+              skills: createInitialSkills(prng, childTraits),
+              actionCounts: createEmptyActionCounts(),
+              usedSkillsThisSeason: createEmptyUsedSkills(),
               knownDiscoveries: [],
               memories: [],
             };

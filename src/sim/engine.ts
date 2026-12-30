@@ -4,6 +4,10 @@ import {
   toAgentSnapshot,
   type AgentState,
 } from './agents/agent.js';
+import {
+  computeSpecializationIndex,
+  decayUnusedSkills,
+} from './agents/skills.js';
 import type {
   CatalystType,
   HistoricalEvent,
@@ -34,6 +38,21 @@ export const DEFAULT_WORLD_CONFIG: WorldConfig = {
   ticksPerSeason: 90,
 };
 
+export interface ConservationCheck {
+  actual: number;
+  expected: number;
+  delta: number;
+}
+
+export interface MultiResourceConservationTotals {
+  ledger: ResourceLedger;
+  food: ConservationCheck;
+  wood: ConservationCheck;
+  stone: ConservationCheck;
+  seeds: ConservationCheck;
+  tools: ConservationCheck;
+}
+
 export class SimulationEngine implements ISimulationEngine {
   private readonly config: WorldConfig;
   private readonly prng: PRNG;
@@ -44,11 +63,16 @@ export class SimulationEngine implements ISimulationEngine {
   private tick = 0;
   private nextAgentSeq = 1;
   private nextMemorySeq = 1;
+  private nextToolSeq = 1;
   private deathsStarvation = 0;
   private deathsAge = 0;
   private birthsCount = 0;
   private sharesCount = 0;
+  private barterTradesCount = 0;
   private theftsCount = 0;
+  private toolsCrafted = 0;
+  private toolsBroken = 0;
+  private agricultureEventsCount = 0;
   private knowledgeLossesCount = 0;
   private previousActiveSkills: string[] = [];
 
@@ -88,6 +112,10 @@ export class SimulationEngine implements ISimulationEngine {
 
   private nextMemoryId = (): string => {
     return `mem_${this.nextMemorySeq++}`;
+  };
+
+  private nextToolId = (): string => {
+    return `tool_${this.nextToolSeq++}`;
   };
 
   private spawnInitialFounders(): void {
@@ -139,11 +167,16 @@ export class SimulationEngine implements ISimulationEngine {
       nextAgentSeq: this.nextAgentSeq,
       nextEventSeq: this.history.nextEventSeq,
       nextMemorySeq: this.nextMemorySeq,
+      nextToolSeq: this.nextToolSeq,
       deathsStarvation: this.deathsStarvation,
       deathsAge: this.deathsAge,
       birthsCount: this.birthsCount,
       sharesCount: this.sharesCount,
+      barterTradesCount: this.barterTradesCount,
       theftsCount: this.theftsCount,
+      toolsCrafted: this.toolsCrafted,
+      toolsBroken: this.toolsBroken,
+      agricultureEventsCount: this.agricultureEventsCount,
       knowledgeLossesCount: this.knowledgeLossesCount,
       previousActiveSkills: this.previousActiveSkills,
       world: this.world,
@@ -156,6 +189,21 @@ export class SimulationEngine implements ISimulationEngine {
   private recordCurrentTelemetry(): void {
     const living = this.agents.filter((a) => a.alive);
     const totalFoodStock = this.world.tiles.reduce((s, t) => s + t.foodStock, 0);
+    const totalWoodStock = this.world.tiles.reduce((s, t) => s + t.woodStock, 0);
+    const totalStoneStock = this.world.tiles.reduce((s, t) => s + t.stoneStock, 0);
+
+    let cultivatedTilesCount = 0;
+    let soilSum = 0;
+    let soilCount = 0;
+    for (const tile of this.world.tiles) {
+      if (tile.cultivation >= 0.15) cultivatedTilesCount += 1;
+      if (tile.baseMaxFoodStock > 0) {
+        soilSum += tile.soilFertility;
+        soilCount += 1;
+      }
+    }
+    const avgSoilFertility = soilCount > 0 ? soilSum / soilCount : 0;
+
     const avgHealth =
       living.length > 0
         ? living.reduce((s, a) => s + a.health, 0) / living.length
@@ -171,6 +219,8 @@ export class SimulationEngine implements ISimulationEngine {
       season: this.currentSeason,
       population: living.length,
       totalFoodStock: Number(totalFoodStock.toFixed(2)),
+      totalWoodStock: Number(totalWoodStock.toFixed(2)),
+      totalStoneStock: Number(totalStoneStock.toFixed(2)),
       avgHealth: Number(avgHealth.toFixed(2)),
       deathsStarvation: this.deathsStarvation,
       deathsAge: this.deathsAge,
@@ -179,7 +229,13 @@ export class SimulationEngine implements ISimulationEngine {
       avgGeneration: Number(avgGeneration.toFixed(2)),
       activeKnowledgeTypes,
       sharesCount: this.sharesCount,
+      barterTradesCount: this.barterTradesCount,
       theftsCount: this.theftsCount,
+      cultivatedTilesCount,
+      avgSoilFertility: Number(avgSoilFertility.toFixed(3)),
+      toolsCrafted: this.toolsCrafted,
+      toolsBroken: this.toolsBroken,
+      specializationIndex: Number(computeSpecializationIndex(this.agents).toFixed(3)),
     });
   }
 
@@ -198,10 +254,10 @@ export class SimulationEngine implements ISimulationEngine {
     const year = this.currentYear;
     const season = this.currentSeason;
 
-    // Layer 1: Ecology
+    // Layer 1: Ecology, germination, soil depletion/fallow recovery, wood regen
     stepWorldEcology(this.world, season);
 
-    // Layer 2: Agent biology, bounded memory & Utility AI
+    // Layer 2: Agent biology, bounded memory, skills, tools & Utility AI
     for (const agent of this.agents) {
       if (!agent.alive) continue;
       const outcome = stepAgentBiologyAndUtility(
@@ -211,7 +267,8 @@ export class SimulationEngine implements ISimulationEngine {
         this.tick,
         this.ticksPerYear,
         this.prng,
-        this.nextMemoryId
+        this.nextMemoryId,
+        this.nextToolId
       );
 
       if (outcome.discovery) {
@@ -224,6 +281,41 @@ export class SimulationEngine implements ISimulationEngine {
           location: { x: agent.x, y: agent.y },
           summary: `${agent.id} discovered ${outcome.discovery.name}`,
           cause: outcome.discovery.cause,
+        });
+      }
+
+      if (outcome.craftedTool) {
+        this.toolsCrafted += 1;
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'craft',
+          actorIds: [agent.id],
+          location: { x: agent.x, y: agent.y },
+          summary: `${agent.id} crafted ${outcome.craftedTool.tool.kind}`,
+          cause: `material_craft: wood=${outcome.craftedTool.tool.woodCost}, stone=${outcome.craftedTool.tool.stoneCost}`,
+        });
+      }
+
+      if (outcome.brokenTools) {
+        this.toolsBroken += outcome.brokenTools.length;
+      }
+
+      if (outcome.agricultureEvent) {
+        this.agricultureEventsCount += 1;
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'agriculture',
+          actorIds: [agent.id],
+          location: {
+            x: outcome.agricultureEvent.x,
+            y: outcome.agricultureEvent.y,
+          },
+          summary: `${agent.id} established cultivated plot at (${outcome.agricultureEvent.x}, ${outcome.agricultureEvent.y})`,
+          cause: `emergent_cultivation: cultivation=${outcome.agricultureEvent.cultivation.toFixed(2)}, sown=${outcome.agricultureEvent.sown.toFixed(2)}`,
         });
       }
 
@@ -244,7 +336,7 @@ export class SimulationEngine implements ISimulationEngine {
       }
     }
 
-    // Layer 3: Directed social graphs, sharing, theft, teaching, reproduction
+    // Layer 3: Directed social graphs, bilateral barter, sharing, theft, teaching, reproduction
     const interactionEvents = resolveLocalInteractions(
       this.agents,
       this.world,
@@ -260,7 +352,13 @@ export class SimulationEngine implements ISimulationEngine {
         this.agents.push(evt.newborn);
         this.birthsCount += 1;
       }
-      if (evt.type === 'trade') this.sharesCount += 1;
+      if (evt.type === 'trade') {
+        if (evt.isBarter) {
+          this.barterTradesCount += 1;
+        } else {
+          this.sharesCount += 1;
+        }
+      }
       if (evt.type === 'conflict') this.theftsCount += 1;
 
       this.history.recordEvent({
@@ -284,8 +382,13 @@ export class SimulationEngine implements ISimulationEngine {
     }
     this.previousActiveSkills = currentSkills;
 
-    // Seasonal telemetry & annual keyframe
+    // Seasonal skill decay, telemetry & annual keyframe
     if (season !== prevSeason) {
+      for (const agent of this.agents) {
+        if (agent.alive) {
+          decayUnusedSkills(agent.skills, agent.usedSkillsThisSeason);
+        }
+      }
       this.recordCurrentTelemetry();
     }
     if (year !== prevYear) {
@@ -311,6 +414,9 @@ export class SimulationEngine implements ISimulationEngine {
         maxFoodStock: Number(t.maxFoodStock.toFixed(3)),
         woodStock: Number(t.woodStock.toFixed(3)),
         stoneStock: Number(t.stoneStock.toFixed(3)),
+        plantedSeeds: Number(t.plantedSeeds.toFixed(3)),
+        cultivation: Number(t.cultivation.toFixed(3)),
+        soilFertility: Number(t.soilFertility.toFixed(3)),
       })),
       agents: this.agents.map((a) => toAgentSnapshot(a, this.ticksPerYear)),
       recentEvents: this.history.events.slice(-50),
@@ -332,11 +438,16 @@ export class SimulationEngine implements ISimulationEngine {
     this.nextAgentSeq = frame.nextAgentSeq;
     this.history.nextEventSeq = frame.nextEventSeq;
     this.nextMemorySeq = frame.nextMemorySeq;
+    this.nextToolSeq = frame.nextToolSeq;
     this.deathsStarvation = frame.deathsStarvation;
     this.deathsAge = frame.deathsAge;
     this.birthsCount = frame.birthsCount;
     this.sharesCount = frame.sharesCount;
+    this.barterTradesCount = frame.barterTradesCount;
     this.theftsCount = frame.theftsCount;
+    this.toolsCrafted = frame.toolsCrafted;
+    this.toolsBroken = frame.toolsBroken;
+    this.agricultureEventsCount = frame.agricultureEventsCount;
     this.knowledgeLossesCount = frame.knowledgeLossesCount;
     this.previousActiveSkills = [...frame.previousActiveSkills];
     this.world = cloneWorldState(frame.world);
@@ -385,7 +496,7 @@ export class SimulationEngine implements ISimulationEngine {
   }
 
   /**
-   * Internal conservation & telemetry helpers for invariant verification.
+   * Internal conservation readout for Milestone 1 & 2 invariant verification.
    */
   public getResourceConservationTotals(): {
     ledger: ResourceLedger;
@@ -398,6 +509,40 @@ export class SimulationEngine implements ISimulationEngine {
       ledger: { ...this.world.ledger },
       worldFood,
       agentFood,
+    };
+  }
+
+  /**
+   * Internal multi-resource conservation readout for Milestone 3 verification.
+   */
+  public getMultiResourceConservationTotals(): MultiResourceConservationTotals {
+    const l = this.world.ledger;
+    const worldFood = this.world.tiles.reduce((s, t) => s + t.foodStock, 0);
+    const worldWood = this.world.tiles.reduce((s, t) => s + t.woodStock, 0);
+    const worldStone = this.world.tiles.reduce((s, t) => s + t.stoneStock, 0);
+    const worldSeeds = this.world.tiles.reduce((s, t) => s + t.plantedSeeds, 0);
+
+    const agentFood = this.agents.reduce((s, a) => s + a.inventoryFood, 0);
+    const agentWood = this.agents.reduce((s, a) => s + a.inventoryWood, 0);
+    const agentStone = this.agents.reduce((s, a) => s + a.inventoryStone, 0);
+    const totalTools = this.agents.reduce((s, a) => s + a.tools.length, 0);
+
+    const foodActual = worldFood + agentFood;
+    const foodExpected = l.initialFood + l.regeneratedFood - l.consumedFood - l.decayedFood;
+    const woodActual = worldWood + agentWood;
+    const woodExpected = l.initialWood + l.regeneratedWood - l.consumedWood - l.decayedWood;
+    const stoneActual = worldStone + agentStone;
+    const stoneExpected = l.initialStone - l.consumedStone;
+    const seedsExpected = l.seedsDropped + l.seedsSown - l.seedsSprouted - l.seedsLost;
+    const toolsExpected = this.toolsCrafted - this.toolsBroken;
+
+    return {
+      ledger: { ...l },
+      food: { actual: foodActual, expected: foodExpected, delta: foodActual - foodExpected },
+      wood: { actual: woodActual, expected: woodExpected, delta: woodActual - woodExpected },
+      stone: { actual: stoneActual, expected: stoneExpected, delta: stoneActual - stoneExpected },
+      seeds: { actual: worldSeeds, expected: seedsExpected, delta: worldSeeds - seedsExpected },
+      tools: { actual: totalTools, expected: toolsExpected, delta: totalTools - toolsExpected },
     };
   }
 

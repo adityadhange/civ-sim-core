@@ -1,9 +1,14 @@
 import type { Biome, CatalystType, ContinentId, Season, TileSnapshot } from '../contract.js';
 import type { PRNG } from '../prng.js';
 
+export const MAX_PLANTED_SEEDS = 3.0;
+export const MIN_SOIL_FERTILITY = 0.3;
+
 export interface TileState extends TileSnapshot {
   elevation: number;
   moisture: number;
+  baseMaxFoodStock: number;
+  maxWoodStock: number;
 }
 
 export interface ResourceLedger {
@@ -17,6 +22,10 @@ export interface ResourceLedger {
   decayedWood: number;
   initialStone: number;
   consumedStone: number;
+  seedsDropped: number;
+  seedsSown: number;
+  seedsSprouted: number;
+  seedsLost: number;
 }
 
 export interface ActiveCatalyst {
@@ -30,6 +39,59 @@ export interface WorldState {
   tiles: TileState[];
   ledger: ResourceLedger;
   activeCatalyst: ActiveCatalyst | null;
+}
+
+export function biomeBaseFertility(biome: Biome): number {
+  switch (biome) {
+    case 'river_valley':
+      return 1.0;
+    case 'grassland':
+    case 'coast':
+      return 0.85;
+    case 'forest':
+      return 0.75;
+    case 'hills':
+      return 0.5;
+    case 'ocean':
+    case 'mountain':
+      return 0;
+  }
+}
+
+export function isFertileBiome(biome: Biome): boolean {
+  return (
+    biome === 'river_valley' ||
+    biome === 'grassland' ||
+    biome === 'coast' ||
+    biome === 'forest'
+  );
+}
+
+/**
+ * Recomputes carrying capacity from cultivation and normalized soil fertility.
+ * Any food clipped above the reduced cap is logged to ledger.decayedFood so
+ * total food conservation holds exactly.
+ */
+export function recomputeTileMaxFoodStock(
+  tile: TileState,
+  ledger: ResourceLedger
+): void {
+  if (tile.baseMaxFoodStock <= 0) return;
+  const baseFert = biomeBaseFertility(tile.biome);
+  if (baseFert <= 0) return;
+
+  const fertilityRatio = tile.soilFertility / baseFert;
+  const nextMax = Math.max(
+    0,
+    tile.baseMaxFoodStock * (1 + 0.65 * tile.cultivation) * fertilityRatio
+  );
+  tile.maxFoodStock = nextMax;
+
+  if (tile.foodStock > nextMax) {
+    const excess = tile.foodStock - nextMax;
+    tile.foodStock = nextMax;
+    ledger.decayedFood += excess;
+  }
 }
 
 function hash2D(x: number, y: number, seed: number): number {
@@ -234,8 +296,13 @@ export function createWorld(width: number, height: number, seed: number, prng: P
         discovered: false,
         foodStock: res.food,
         maxFoodStock: res.maxFood,
+        baseMaxFoodStock: res.maxFood,
         woodStock: res.wood,
+        maxWoodStock: res.wood,
         stoneStock: res.stone,
+        plantedSeeds: 0,
+        cultivation: 0,
+        soilFertility: biomeBaseFertility(biome),
         elevation: elev,
         moisture: moist,
       };
@@ -257,6 +324,10 @@ export function createWorld(width: number, height: number, seed: number, prng: P
       decayedWood: 0,
       initialStone,
       consumedStone: 0,
+      seedsDropped: 0,
+      seedsSown: 0,
+      seedsSprouted: 0,
+      seedsLost: 0,
     },
     activeCatalyst: null,
   };
@@ -308,26 +379,93 @@ export function stepWorldEcology(world: WorldState, season: Season): void {
 
   for (let i = 0; i < world.tiles.length; i++) {
     const tile = world.tiles[i]!;
-    if (tile.maxFoodStock <= 0) continue;
 
-    if (season === 'winter') {
-      const decayRate =
-        world.activeCatalyst?.type === 'harsh_winter' ? 0.015 : 0.008;
-      const decay = Math.min(tile.foodStock, tile.foodStock * decayRate);
-      tile.foodStock -= decay;
-      world.ledger.decayedFood += decay;
+    // 1. Seed frost decay in winter
+    if (season === 'winter' && tile.plantedSeeds > 0) {
+      const loss = Math.min(tile.plantedSeeds, tile.plantedSeeds * 0.002);
+      tile.plantedSeeds -= loss;
+      world.ledger.seedsLost += loss;
     }
 
-    if (tile.foodStock < tile.maxFoodStock && regenMult > 0) {
-      const baseRate = 0.006 * regenMult;
-      const headRoom = tile.maxFoodStock - tile.foodStock;
-      const growth = Math.min(
-        headRoom,
-        Math.max(0.004 * regenMult, tile.foodStock * baseRate + 0.008 * regenMult)
+    // 2. Seed germination in spring/summer (physical affordance, no tech unlocks)
+    let sproutYield = 0;
+    if (
+      (season === 'spring' || season === 'summer') &&
+      tile.plantedSeeds >= 0.05 &&
+      tile.soilFertility > 0.35 &&
+      regenMult > 0
+    ) {
+      const germinated = Math.min(
+        tile.plantedSeeds,
+        0.015 * regenMult * tile.soilFertility * (1 + 0.8 * tile.cultivation)
       );
-      const actualGrowth = Math.min(headRoom, growth);
-      tile.foodStock += actualGrowth;
-      world.ledger.regeneratedFood += actualGrowth;
+      tile.plantedSeeds -= germinated;
+      world.ledger.seedsSprouted += germinated;
+      tile.cultivation = Math.min(1.0, tile.cultivation + 0.35 * germinated);
+      sproutYield = germinated * 2.6;
+    }
+
+    // 3. Slow untended cultivation decay
+    if (tile.cultivation > 0) {
+      tile.cultivation = Math.max(0, tile.cultivation - 0.0005);
+    }
+
+    // 4. Soil depletion under heavy cultivation & fallow recovery toward biome baseline
+    const baseFert = biomeBaseFertility(tile.biome);
+    if (baseFert > 0) {
+      if (tile.cultivation > 0.15) {
+        tile.soilFertility = Math.max(
+          MIN_SOIL_FERTILITY,
+          tile.soilFertility - 0.00025 * tile.cultivation
+        );
+      } else if (tile.soilFertility < baseFert) {
+        tile.soilFertility = Math.min(baseFert, tile.soilFertility + 0.0002);
+      }
+    }
+
+    // 5. Recompute ecological carrying capacity (exact food clipping if exhausted)
+    if (tile.baseMaxFoodStock > 0) {
+      recomputeTileMaxFoodStock(tile, world.ledger);
+
+      if (sproutYield > 0) {
+        const sproutHeadroom = Math.max(0, tile.maxFoodStock - tile.foodStock);
+        const actualSprout = Math.min(sproutHeadroom, sproutYield);
+        if (actualSprout > 0) {
+          tile.foodStock += actualSprout;
+          world.ledger.regeneratedFood += actualSprout;
+        }
+      }
+
+      if (season === 'winter') {
+        const decayRate =
+          world.activeCatalyst?.type === 'harsh_winter' ? 0.015 : 0.008;
+        const decay = Math.min(tile.foodStock, tile.foodStock * decayRate);
+        tile.foodStock -= decay;
+        world.ledger.decayedFood += decay;
+      }
+
+      if (tile.foodStock < tile.maxFoodStock && regenMult > 0) {
+        const baseRate = 0.006 * regenMult;
+        const headRoom = tile.maxFoodStock - tile.foodStock;
+        const growth = Math.min(
+          headRoom,
+          Math.max(0.004 * regenMult, tile.foodStock * baseRate + 0.008 * regenMult)
+        );
+        const actualGrowth = Math.min(headRoom, growth);
+        tile.foodStock += actualGrowth;
+        world.ledger.regeneratedFood += actualGrowth;
+      }
+    }
+
+    // 6. Slow wood regeneration toward initial forest/biome cap (stone is non-renewable)
+    if (tile.maxWoodStock > 0 && tile.woodStock < tile.maxWoodStock && regenMult > 0) {
+      const woodHeadroom = tile.maxWoodStock - tile.woodStock;
+      const woodGrowth = Math.min(
+        woodHeadroom,
+        0.004 * regenMult + tile.woodStock * 0.0015 * regenMult
+      );
+      tile.woodStock += woodGrowth;
+      world.ledger.regeneratedWood += woodGrowth;
     }
   }
 

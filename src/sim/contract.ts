@@ -10,6 +10,14 @@ export interface WorldConfig {
   ticksPerSeason: number;  // default: 90 (360 ticks = 1 year)
 }
 
+export interface AgentSkillsSnapshot {
+  foraging: number;
+  woodcutting: number;
+  mining: number;
+  crafting: number;
+  farming: number;
+}
+
 export interface TileSnapshot {
   x: number;
   y: number;
@@ -20,6 +28,9 @@ export interface TileSnapshot {
   maxFoodStock: number;
   woodStock: number;
   stoneStock: number;
+  plantedSeeds: number;
+  cultivation: number;
+  soilFertility: number;
 }
 
 export interface AgentSnapshot {
@@ -33,12 +44,18 @@ export interface AgentSnapshot {
   energy: number;      // 0 (exhausted) to 100 (rested)
   currentAction: string;
   inventoryFood: number;
+  inventoryWood: number;
+  inventoryStone: number;
+  toolCount: number;
+  avgToolDurability: number;
   traits: {
     curiosity: number;
     cooperation: number;
     aggression: number;
     riskTolerance: number;
   };
+  skills: AgentSkillsSnapshot;
+  primaryFocus: string;
   knownDiscoveries: string[];
   generation: number;
   parentIds: string[];
@@ -51,7 +68,16 @@ export interface HistoricalEvent {
   tick: number;
   year: number;
   season: Season;
-  type: 'birth' | 'death' | 'discovery' | 'trade' | 'conflict' | 'migration' | 'catalyst';
+  type:
+    | 'birth'
+    | 'death'
+    | 'discovery'
+    | 'trade'
+    | 'conflict'
+    | 'migration'
+    | 'catalyst'
+    | 'craft'
+    | 'agriculture';
   actorIds: string[];
   location: { x: number; y: number };
   summary: string;
@@ -63,6 +89,8 @@ export interface TelemetryPoint {
   season: Season;
   population: number;
   totalFoodStock: number;
+  totalWoodStock: number;
+  totalStoneStock: number;
   avgHealth: number;
   deathsStarvation: number;
   deathsAge: number;
@@ -71,7 +99,13 @@ export interface TelemetryPoint {
   avgGeneration: number;
   activeKnowledgeTypes: string[];
   sharesCount: number;
+  barterTradesCount: number;
   theftsCount: number;
+  cultivatedTilesCount: number;
+  avgSoilFertility: number;
+  toolsCrafted: number;
+  toolsBroken: number;
+  specializationIndex: number;
 }
 
 export interface WorldSnapshot {

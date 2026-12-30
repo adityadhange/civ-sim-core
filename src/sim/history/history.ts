@@ -9,11 +9,16 @@ export interface AnnualKeyframe {
   nextAgentSeq: number;
   nextEventSeq: number;
   nextMemorySeq: number;
+  nextToolSeq: number;
   deathsStarvation: number;
   deathsAge: number;
   birthsCount: number;
   sharesCount: number;
+  barterTradesCount: number;
   theftsCount: number;
+  toolsCrafted: number;
+  toolsBroken: number;
+  agricultureEventsCount: number;
   knowledgeLossesCount: number;
   previousActiveSkills: string[];
   world: WorldState;
@@ -36,8 +41,12 @@ export function cloneAgents(agents: AgentState[]): AgentState[] {
   return agents.map((a) => ({
     ...a,
     parentIds: [...a.parentIds],
+    tools: a.tools.map((t) => ({ ...t })),
     trust: { ...a.trust },
     traits: { ...a.traits },
+    skills: { ...a.skills },
+    actionCounts: { ...a.actionCounts },
+    usedSkillsThisSeason: { ...a.usedSkillsThisSeason },
     knownDiscoveries: [...a.knownDiscoveries],
     memories: a.memories.map((m) => ({ ...m })),
   }));
