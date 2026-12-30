@@ -10,7 +10,7 @@ import {
 } from './memory.js';
 
 export const PERCEPTION_RADIUS = 4;
-export const BASE_MAX_INVENTORY_FOOD = 5.5;
+export const BASE_MAX_INVENTORY_FOOD = 8.0;
 export const MAX_TRUST_PEERS = 40;
 
 export const SKILL_RIVER_FORAGING = 'river_foraging';
@@ -280,8 +280,8 @@ export function stepAgentBiologyAndUtility(
   const maxInv = getMaxInventoryFood(agent);
 
   // Winter increases metabolic cost
-  const winterPenalty = season === 'winter' ? 2.75 : 1.0;
-  agent.hunger = clamp(agent.hunger + 0.85 * winterPenalty, 0, 100);
+  const winterPenalty = season === 'winter' ? 1.85 : 1.0;
+  agent.hunger = clamp(agent.hunger + 1.15 * winterPenalty, 0, 100);
   agent.energy = clamp(agent.energy - 0.3, 0, 100);
 
   // winter_caching halves carried-food spoilage
@@ -325,7 +325,7 @@ export function stepAgentBiologyAndUtility(
     const consumed = clamp(needed, 0, agent.inventoryFood);
     agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, maxInv);
     world.ledger.consumedFood += consumed;
-    agent.hunger = clamp(agent.hunger - consumed * 20, 0, 100);
+    agent.hunger = clamp(agent.hunger - consumed * 11.2, 0, 100);
     if (agent.hunger < 40) {
       agent.health = clamp(agent.health + 0.4, 0, 100);
     }
@@ -342,7 +342,7 @@ export function stepAgentBiologyAndUtility(
       agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING)
         ? 1.25
         : 1.0;
-    const winterForage = season === 'winter' ? 0.04 : 1.0;
+    const winterForage = season === 'winter' ? 0.18 : 1.0;
     const capacity = maxInv - agent.inventoryFood;
     const amount = Math.min(capacity, currentTile.foodStock, 0.55 * riverBonus * winterForage);
     if (amount > 0) {
@@ -397,7 +397,7 @@ export function stepAgentBiologyAndUtility(
     const consumed = Math.min(agent.inventoryFood, 1.5);
     agent.inventoryFood = clamp(agent.inventoryFood - consumed, 0, maxInv);
     world.ledger.consumedFood += consumed;
-    agent.hunger = clamp(agent.hunger - consumed * 20, 0, 100);
+    agent.hunger = clamp(agent.hunger - consumed * 11.2, 0, 100);
   }
 
   // Independent skill discovery (strictly per-agent, no global unlocks)
@@ -430,17 +430,17 @@ export function stepAgentBiologyAndUtility(
 
   // Starvation & winter exposure hazard
   if (agent.hunger >= 95) {
-    agent.health = clamp(agent.health - 5.2, 0, 100);
+    agent.health = clamp(agent.health - 7.5, 0, 100);
     recordMemory(
       agent.memories,
       { kind: 'hazard', tick, x: agent.x, y: agent.y, valence: -0.9 },
       nextMemoryId
     );
-  } else if (agent.hunger >= 75) {
-    agent.health = clamp(agent.health - 2.2, 0, 100);
+  } else if (agent.hunger >= 78) {
+    agent.health = clamp(agent.health - 3.2, 0, 100);
   }
-  if (season === 'winter' && agent.hunger > 50) {
-    agent.health = clamp(agent.health - 1.25, 0, 100);
+  if (season === 'winter' && agent.hunger > 65) {
+    agent.health = clamp(agent.health - 0.45, 0, 100);
   }
 
   if (agent.health <= 0) {

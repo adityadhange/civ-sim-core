@@ -114,7 +114,7 @@ export class SimulationEngine implements ISimulationEngine {
 
     for (let i = 0; i < this.config.initialFounders; i++) {
       const tile = this.prng.pick(spawnPool);
-      const ageYears = this.prng.nextInt(17, 25);
+      const ageYears = this.prng.nextInt(22, 34);
       const agent = createAgent(
         this.nextAgentId(),
         tile.x,
@@ -248,6 +248,7 @@ export class SimulationEngine implements ISimulationEngine {
     const interactionEvents = resolveLocalInteractions(
       this.agents,
       this.world,
+      season,
       this.tick,
       this.prng,
       this.nextAgentId,

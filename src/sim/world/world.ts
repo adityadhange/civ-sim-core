@@ -191,6 +191,7 @@ export function createWorld(width: number, height: number, seed: number, prng: P
     }
   }
 
+  const worldFertility = prng.nextFloat(0.35, 1.35);
   const tiles: TileState[] = new Array(width * height);
   let initialFood = 0;
   let initialWood = 0;
@@ -218,6 +219,8 @@ export function createWorld(width: number, height: number, seed: number, prng: P
 
       const biome = classifyBiome(elev, moist, nearOcean);
       const res = baseResourcesForBiome(biome, prng);
+      res.food *= worldFertility;
+      res.maxFood *= worldFertility;
 
       initialFood += res.food;
       initialWood += res.wood;

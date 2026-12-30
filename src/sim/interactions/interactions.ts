@@ -7,6 +7,7 @@ import {
   type AgentState,
 } from '../agents/agent.js';
 import { recordMemory } from '../agents/memory.js';
+import type { Season } from '../contract.js';
 import type { PRNG } from '../prng.js';
 import { getTile, type WorldState } from '../world/world.js';
 
@@ -63,6 +64,7 @@ export function computeStealUtility(thief: AgentState, victimId: string): number
 export function resolveLocalInteractions(
   agents: AgentState[],
   world: WorldState,
+  season: Season,
   tick: number,
   prng: PRNG,
   nextAgentId: () => string,
@@ -168,18 +170,20 @@ export function resolveLocalInteractions(
             tryShare(b, a);
           }
 
-          // 2. Steal Food (hunger >= 65, no food on current tile, neighbor carries food)
+          // 2. Steal Food (hunger >= 65, low inventory, scarce tile or winter, neighbor carries food)
           const trySteal = (thief: AgentState, victim: AgentState): boolean => {
             const tile = getTile(world, thief.x, thief.y);
+            const tileScarce = (tile ? tile.foodStock < 0.5 : true) || season === 'winter';
             if (
               thief.hunger < 65 ||
-              (tile && tile.foodStock >= 0.3) ||
-              victim.inventoryFood <= 0.5
+              thief.inventoryFood >= 1.2 ||
+              !tileScarce ||
+              victim.inventoryFood <= 1.0
             ) {
               return false;
             }
             const utility = computeStealUtility(thief, victim.id);
-            if (utility <= 0.45 || !prng.chance(clamp(utility * 0.25, 0.02, 0.5))) {
+            if (utility <= 0.15 || !prng.chance(clamp(utility * 0.65, 0.08, 0.6))) {
               return false;
             }
 
@@ -409,15 +413,31 @@ export function resolveLocalInteractions(
     }
   }
 
-  // Update each living agent's local reputation readout from nearby peers
+  // Update each living agent's local reputation readout strictly from peers within PERCEPTION_RADIUS
   for (const agent of living) {
     if (!agent.alive) continue;
+    const nearbyPeers: AgentState[] = [];
+    for (let dy = -PERCEPTION_RADIUS; dy <= PERCEPTION_RADIUS; dy++) {
+      for (let dx = -PERCEPTION_RADIUS; dx <= PERCEPTION_RADIUS; dx++) {
+        if (dx * dx + dy * dy > PERCEPTION_RADIUS * PERCEPTION_RADIUS) continue;
+        const nx = agent.x + dx;
+        const ny = agent.y + dy;
+        if (nx < 0 || nx >= world.width || ny < 0 || ny >= world.height) continue;
+        const bucket = buckets.get(ny * world.width + nx);
+        if (!bucket) continue;
+        for (const p of bucket) {
+          if (p.id !== agent.id && p.alive) {
+            nearbyPeers.push(p);
+          }
+        }
+      }
+    }
+
     let sum = 0;
     let count = 0;
-    for (const peer of living) {
-      if (peer.id === agent.id) continue;
+    for (const peer of nearbyPeers) {
       if (agent.id in peer.trust) {
-        sum += peer.trust[agent.id]!;
+        sum += computeLocalReputation(peer, agent.id, nearbyPeers);
         count += 1;
       }
     }

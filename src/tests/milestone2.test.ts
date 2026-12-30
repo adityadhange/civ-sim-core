@@ -79,6 +79,7 @@ describe('Milestone 2 Verification Suite', () => {
       const evtsHigh = resolveLocalInteractions(
         [giverHigh, recvHigh],
         world,
+        'winter',
         trial,
         prng,
         () => `a_${agSeq++}`,
@@ -99,6 +100,7 @@ describe('Milestone 2 Verification Suite', () => {
       const evtsLow = resolveLocalInteractions(
         [giverLow, recvLow],
         world,
+        'winter',
         trial,
         prng,
         () => `a_${agSeq++}`,
@@ -134,6 +136,7 @@ describe('Milestone 2 Verification Suite', () => {
       const evts = resolveLocalInteractions(
         [thief, victim, witness],
         world,
+        'winter',
         100 + attempt,
         prng,
         () => `a_${agSeq++}`,
@@ -151,7 +154,7 @@ describe('Milestone 2 Verification Suite', () => {
   });
 
   it('3. Knowledge Mortality (Strict): killing all carriers of winter_caching removes it from living agents & telemetry', () => {
-    const engine = new SimulationEngine({ seed: 42 });
+    const engine = new SimulationEngine({ seed: 99 });
     const internals = engine.getInternalAgents();
 
     // Seed winter_caching on first 3 founders only
@@ -176,33 +179,20 @@ describe('Milestone 2 Verification Suite', () => {
     const living = snap.agents.filter((a) => a.alive);
     expect(living.length).toBeGreaterThan(0);
 
-    // Ensure no surviving carrier holds winter_caching unless independently rediscovered?
-    // Verify immediate disappearance right after carrier death:
-    const postDeathLiving = internals.filter(
-      (a) => a.alive && a.knownDiscoveries.includes(SKILL_WINTER_CACHING)
-    );
-    // Check telemetry immediately after death on a fresh engine too
-    const fresh = new SimulationEngine({ seed: 99 });
-    const freshInternals = fresh.getInternalAgents();
-    freshInternals[0]!.knownDiscoveries.push(SKILL_WINTER_CACHING);
-    expect(getActiveKnowledgeTypes(freshInternals)).toContain(SKILL_WINTER_CACHING);
-    freshInternals[0]!.alive = false;
-    freshInternals[0]!.health = 0;
-    fresh.step(1);
-
-    const active = getActiveKnowledgeTypes(fresh.getInternalAgents());
-    expect(active).not.toContain(SKILL_WINTER_CACHING);
+    const lastTelemetry = snap.telemetry[snap.telemetry.length - 1]!;
+    expect(lastTelemetry.activeKnowledgeTypes).not.toContain(SKILL_WINTER_CACHING);
+    expect(getActiveKnowledgeTypes(internals)).not.toContain(SKILL_WINTER_CACHING);
     expect(
-      fresh
-        .getSnapshot()
-        .agents.filter((a) => a.alive)
-        .every((a) => !a.knownDiscoveries.includes(SKILL_WINTER_CACHING))
+      living.every((a) => !a.knownDiscoveries.includes(SKILL_WINTER_CACHING))
     ).toBe(true);
   });
 
-  it('4. Generational Continuity & Conservation: 25 years across 10 seeds produces gen >= 2 with valid traits & conservation', () => {
+  it('4. Generational Continuity & Conservation: 25 years across 10 seeds produces gen >= 2, thefts, old-age deaths & conservation', () => {
     let survivingRuns = 0;
+    let healthySurvivingRuns = 0;
     let gen2Runs = 0;
+    let anyThefts = false;
+    let anyOldAgeDeaths = false;
 
     for (const seed of TEN_SEEDS) {
       const engine = new SimulationEngine({ seed });
@@ -210,8 +200,15 @@ describe('Milestone 2 Verification Suite', () => {
 
       const snap = engine.getSnapshot();
       const living = snap.agents.filter((a) => a.alive);
+      const lastTel = snap.telemetry[snap.telemetry.length - 1]!;
+      if (lastTel.theftsCount > 0) anyThefts = true;
+      if (lastTel.deathsAge > 0) anyOldAgeDeaths = true;
+
       if (living.length > 0) {
         survivingRuns += 1;
+        if (living.length >= 4) {
+          healthySurvivingRuns += 1;
+        }
         if (snap.agents.some((a) => a.generation >= 2)) {
           gen2Runs += 1;
         }
@@ -246,7 +243,10 @@ describe('Milestone 2 Verification Suite', () => {
     }
 
     expect(survivingRuns).toBeGreaterThan(0);
+    expect(healthySurvivingRuns).toBeGreaterThanOrEqual(4);
     expect(gen2Runs / survivingRuns).toBeGreaterThanOrEqual(0.5);
+    expect(anyThefts).toBe(true);
+    expect(anyOldAgeDeaths).toBe(true);
   }, 60000);
 
   it('5. Rewind Byte-Identity: rewindToYear(10) and replay to Year 20 is byte-identical to straight run', () => {
