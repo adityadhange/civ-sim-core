@@ -12,44 +12,102 @@ import {
   createEmptyUsedSkills,
   createInitialSkills,
 } from '../agents/skills.js';
+import { MAX_INVENTORY_WOOD } from '../agents/tools.js';
 import type { Season } from '../contract.js';
 import type { PRNG } from '../prng.js';
 import { getTile, type WorldState } from '../world/world.js';
-import { tryExecuteBilateralBarter } from './barter.js';
+import {
+  computeBaseMarginalUtility,
+  tryExecuteBilateralBarter,
+  type BarterSwapResult,
+  type TradeGood,
+} from './barter.js';
+import { computeLocalReputation, isOstracizedBy } from './norms.js';
+
+export { computeLocalReputation, isOstracizedBy } from './norms.js';
 
 export interface InteractionEventData {
-  type: 'trade' | 'conflict' | 'discovery' | 'birth';
+  type: 'trade' | 'conflict' | 'discovery' | 'birth' | 'norm';
   actorIds: string[];
   location: { x: number; y: number };
   summary: string;
   cause: string;
   newborn?: AgentState;
   isBarter?: boolean;
+  isMediated?: boolean;
+  isRetaliation?: boolean;
+  isTheft?: boolean;
+  isMediumTrade?: boolean;
+  mediumGood?: 'food' | 'wood' | 'stone';
 }
 
-export function computeLocalReputation(
-  observer: AgentState,
-  targetId: string,
-  nearbyLivingPeers: readonly AgentState[]
-): number {
-  const directTrust = observer.trust[targetId] ?? 0;
+const BULK_GOOD_LIST: readonly ('food' | 'wood' | 'stone')[] = [
+  'food',
+  'wood',
+  'stone',
+];
 
-  let gossipWeightSum = 0;
-  let gossipWeightedScore = 0;
-  for (const peer of nearbyLivingPeers) {
-    if (peer.id === observer.id || peer.id === targetId || !peer.alive) continue;
-    const dist = Math.abs(peer.x - observer.x) + Math.abs(peer.y - observer.y);
-    if (dist > PERCEPTION_RADIUS) continue;
-    const trustInPeer = observer.trust[peer.id] ?? 0;
-    if (trustInPeer > 0.2) {
-      const peerOpinion = peer.trust[targetId] ?? 0;
-      gossipWeightSum += trustInPeer;
-      gossipWeightedScore += trustInPeer * peerOpinion;
+function getBulkStockLocal(
+  agent: AgentState,
+  good: 'food' | 'wood' | 'stone'
+): number {
+  switch (good) {
+    case 'food':
+      return agent.inventoryFood;
+    case 'wood':
+      return agent.inventoryWood;
+    case 'stone':
+      return agent.inventoryStone;
+  }
+}
+
+function computeBaseGains(
+  a: AgentState,
+  b: AgentState,
+  swap: BarterSwapResult,
+  season: Season
+): { gainA: number; gainB: number } {
+  const mu = (
+    agent: AgentState,
+    good: TradeGood
+  ): number => computeBaseMarginalUtility(agent, good, season);
+  const gainA = mu(a, swap.giveB) * swap.qtyB - mu(a, swap.giveA) * swap.qtyA;
+  const gainB = mu(b, swap.giveA) * swap.qtyA - mu(b, swap.giveB) * swap.qtyB;
+  return { gainA, gainB };
+}
+
+function findSurplusDesire(
+  agent: AgentState,
+  season: Season
+): {
+  surplus: 'food' | 'wood' | 'stone';
+  desires: 'food' | 'wood' | 'stone';
+  gap: number;
+} | null {
+  let best: {
+    surplus: 'food' | 'wood' | 'stone';
+    desires: 'food' | 'wood' | 'stone';
+    gap: number;
+  } | null = null;
+  for (const surplus of BULK_GOOD_LIST) {
+    if (getBulkStockLocal(agent, surplus) < 1.0) continue;
+    const surplusMu = computeBaseMarginalUtility(agent, surplus, season);
+    for (const desired of BULK_GOOD_LIST) {
+      if (desired === surplus) continue;
+      const gap =
+        computeBaseMarginalUtility(agent, desired, season) - surplusMu;
+      if (!best || gap > best.gap) {
+        best = { surplus, desires: desired, gap };
+      }
     }
   }
+  if (best && best.gap >= 0.15) return best;
+  return null;
+}
 
-  const gossipScore = gossipWeightSum > 0 ? gossipWeightedScore / gossipWeightSum : 0;
-  return clamp(directTrust * 0.7 + gossipScore * 0.3, -1, 1);
+function clampLiquidity(v: number): number {
+  if (!Number.isFinite(v)) return 0.05;
+  return Math.max(0.05, Math.min(1.0, v));
 }
 
 export function computeShareUtility(giver: AgentState, receiverId: string): number {
@@ -82,6 +140,197 @@ export function resolveLocalInteractions(
   const living = agents.filter((a) => a.alive);
   const aliveSet = new Set(living.map((a) => a.id));
 
+  // Precompute qualifying grievance targets once per tick (O(N * memory), not per pair)
+  const grievanceOffenders = new Map<AgentState, Set<string>>();
+  for (const a of living) {
+    let set: Set<string> | null = null;
+    for (const m of a.memories) {
+      if (
+        m.kind === 'social_event' &&
+        m.valence <= -0.55 &&
+        m.strength >= 0.35 &&
+        m.tick < tick &&
+        m.subjectId
+      ) {
+        if (!set) set = new Set();
+        set.add(m.subjectId);
+      }
+    }
+    if (set) grievanceOffenders.set(a, set);
+  }
+
+  const tryResolveDispute = (victim: AgentState, offender: AgentState): void => {
+    const targets = grievanceOffenders.get(victim);
+    if (!targets || !targets.has(offender.id)) return;
+    if (tick - victim.lastDisputeTick < 20) return;
+    if (tick - offender.lastDisputeTick < 20) return;
+    const grievance = victim.memories.find(
+      (m) =>
+        m.kind === 'social_event' &&
+        m.subjectId === offender.id &&
+        m.valence <= -0.55 &&
+        m.strength >= 0.35
+    );
+    if (!grievance) return;
+    if (grievance.tick >= tick) return;
+
+    let mediator: AgentState | null = null;
+    let bestMediatorScore = -1;
+    for (const m of living) {
+      if (m.id === victim.id || m.id === offender.id || !m.alive) continue;
+      const dist = Math.abs(m.x - victim.x) + Math.abs(m.y - victim.y);
+      if (dist > PERCEPTION_RADIUS) continue;
+      const tV = victim.trust[m.id] ?? 0;
+      const tO = offender.trust[m.id] ?? 0;
+      if (tV < 0.25 || tO < 0.25) continue;
+      if (m.traits.cooperation < 0.45) continue;
+      const score = m.traits.cooperation * Math.min(tV, tO);
+      if (score > bestMediatorScore) {
+        bestMediatorScore = score;
+        mediator = m;
+      }
+    }
+
+    if (mediator) {
+      let restoredQty = 0;
+      let restoredGood = 'none';
+      const foodRoom = Math.max(
+        0,
+        getMaxInventoryFood(victim) - victim.inventoryFood
+      );
+      if (offender.inventoryFood >= 1.2 && foodRoom > 0.001) {
+        const qty = Math.min(0.8, offender.inventoryFood - 0.5, foodRoom);
+        if (qty > 0.001) {
+          offender.inventoryFood -= qty;
+          victim.inventoryFood += qty;
+          restoredQty = qty;
+          restoredGood = 'food';
+        }
+      } else if (offender.inventoryWood >= 0.8) {
+        const woodRoom = Math.max(
+          0,
+          MAX_INVENTORY_WOOD - victim.inventoryWood
+        );
+        const qty = Math.min(0.6, offender.inventoryWood, woodRoom);
+        if (qty > 0.001) {
+          offender.inventoryWood -= qty;
+          victim.inventoryWood += qty;
+          restoredQty = qty;
+          restoredGood = 'wood';
+        }
+      }
+
+      adjustPeerTrust(victim, offender.id, 0.22, aliveSet);
+      adjustPeerTrust(offender, victim.id, 0.1, aliveSet);
+      adjustPeerTrust(victim, mediator.id, 0.08, aliveSet);
+      adjustPeerTrust(offender, mediator.id, 0.08, aliveSet);
+      for (const w of living) {
+        if (
+          !w.alive ||
+          w.id === victim.id ||
+          w.id === offender.id ||
+          w.id === mediator.id
+        ) {
+          continue;
+        }
+        if (
+          Math.abs(w.x - victim.x) + Math.abs(w.y - victim.y) >
+          PERCEPTION_RADIUS
+        ) {
+          continue;
+        }
+        adjustPeerTrust(w, offender.id, 0.1, aliveSet);
+      }
+      for (const mem of victim.memories) {
+        if (
+          mem.kind === 'social_event' &&
+          mem.subjectId === offender.id &&
+          mem.valence <= -0.55
+        ) {
+          mem.valence = Math.max(-0.15, mem.valence + 0.65);
+          mem.strength *= 0.4;
+        }
+      }
+      victim.lastDisputeTick = tick;
+      offender.lastDisputeTick = tick;
+      events.push({
+        type: 'norm',
+        isMediated: true,
+        actorIds: [victim.id, offender.id, mediator.id],
+        location: { x: victim.x, y: victim.y },
+        summary: `${mediator.id} mediated a dispute between ${victim.id} and ${offender.id}`,
+        cause: `mediated_restitution: mediator=${mediator.id}, restored=${restoredQty.toFixed(2)}${restoredGood}`,
+      });
+      return;
+    }
+
+    if (victim.traits.aggression > 0.55) {
+      victim.energy = clamp(victim.energy - 6, 0, 100);
+      offender.energy = clamp(offender.energy - 6, 0, 100);
+      offender.health = clamp(offender.health - 4, 0, 100);
+      let recovered = 0;
+      const room = Math.max(
+        0,
+        getMaxInventoryFood(victim) - victim.inventoryFood
+      );
+      if (offender.inventoryFood >= 0.8 && room > 0.001) {
+        const qty = Math.min(0.6, offender.inventoryFood, room);
+        if (qty > 0.001) {
+          offender.inventoryFood -= qty;
+          victim.inventoryFood += qty;
+          recovered = qty;
+        }
+      }
+      adjustPeerTrust(victim, offender.id, -0.2, aliveSet);
+      adjustPeerTrust(offender, victim.id, -0.25, aliveSet);
+      victim.lastDisputeTick = tick;
+      offender.lastDisputeTick = tick;
+      for (const mem of victim.memories) {
+        if (
+          mem.kind === 'social_event' &&
+          mem.subjectId === offender.id &&
+          mem.valence <= -0.55
+        ) {
+          mem.strength *= 0.5;
+        }
+      }
+      events.push({
+        type: 'conflict',
+        isRetaliation: true,
+        actorIds: [victim.id, offender.id],
+        location: { x: victim.x, y: victim.y },
+        summary: `${victim.id} retaliated against ${offender.id}`,
+        cause: `unmediated_retaliation: aggression=${victim.traits.aggression.toFixed(2)}, recovered=${recovered.toFixed(2)}`,
+      });
+      return;
+    }
+
+    const prevRep = computeLocalReputation(victim, offender.id, living);
+    adjustPeerTrust(victim, offender.id, -0.1, aliveSet);
+    for (const mem of victim.memories) {
+      if (
+        mem.kind === 'social_event' &&
+        mem.subjectId === offender.id &&
+        mem.valence <= -0.55
+      ) {
+        mem.valence = Math.max(-1, mem.valence - 0.05);
+        mem.strength = Math.min(1, mem.strength + 0.05);
+      }
+    }
+    victim.lastDisputeTick = tick;
+    offender.lastDisputeTick = tick;
+    const newRep = computeLocalReputation(victim, offender.id, living);
+    if (prevRep > -0.35 && newRep <= -0.35) {
+      events.push({
+        type: 'norm',
+        actorIds: [victim.id, offender.id],
+        location: { x: victim.x, y: victim.y },
+        summary: `${victim.id} began shunning ${offender.id}`,
+        cause: `informal_shunning: local_rep=${newRep.toFixed(2)}`,
+      });
+    }
+  };
+
   // Spatial bucket by tile coordinate for O(N) local neighbor lookup
   const buckets = new Map<number, AgentState[]>();
   for (const agent of living) {
@@ -94,7 +343,21 @@ export function resolveLocalInteractions(
     list.push(agent);
   }
 
-  const seenPairs = new Set<string>();
+  const seenPairs = new Set<number>();
+  const livingCount = living.length;
+  const indexById = new Map<string, number>();
+  for (let i = 0; i < livingCount; i++) {
+    indexById.set(living[i]!.id, i);
+  }
+  const canOstracize = new Set<AgentState>();
+  for (const agent of living) {
+    for (const key in agent.trust) {
+      if (agent.trust[key]! <= -0.0714) {
+        canOstracize.add(agent);
+        break;
+      }
+    }
+  }
 
   for (const a of living) {
     if (!a.alive) continue;
@@ -111,20 +374,76 @@ export function resolveLocalInteractions(
 
         for (const b of neighbors) {
           if (!b.alive || a.id === b.id) continue;
-          const pairKey = a.id < b.id ? `${a.id}|${b.id}` : `${b.id}|${a.id}`;
+          const idxA = indexById.get(a.id)!;
+          const idxB = indexById.get(b.id)!;
+          const pairKey =
+            idxA < idxB
+              ? idxA * livingCount + idxB
+              : idxB * livingCount + idxA;
           if (seenPairs.has(pairKey)) continue;
           seenPairs.add(pairKey);
+          const pairOstracized =
+            (canOstracize.has(a) && isOstracizedBy(a, b.id, living)) ||
+            (canOstracize.has(b) && isOstracizedBy(b, a.id, living));
 
-          // 0. Bilateral Barter via subjective marginal utility (no global price table)
-          const barter =
-            tick - a.lastTradeTick >= 25 && tick - b.lastTradeTick >= 25
-              ? tryExecuteBilateralBarter(a, b, season, 0.18)
-              : null;
+          // 0. Informal dispute resolution (no courts; grounded in negative memories)
+          if (grievanceOffenders.size > 0) {
+            tryResolveDispute(a, b);
+            tryResolveDispute(b, a);
+          }
+
+          // 0b. Bilateral Barter via subjective marginal utility (no global price table)
+          const barterEligible =
+            !pairOstracized &&
+            tick - a.lastTradeTick >= 25 &&
+            tick - b.lastTradeTick >= 25;
+          const barter = barterEligible
+            ? tryExecuteBilateralBarter(a, b, season, 0.18, {
+                useLiquidity: true,
+              })
+            : null;
           if (barter) {
             a.lastTradeTick = tick;
             b.lastTradeTick = tick;
             adjustPeerTrust(a, b.id, 0.03, aliveSet);
             adjustPeerTrust(b, a.id, 0.03, aliveSet);
+
+            let isMediumTrade = false;
+            let mediumGood: 'food' | 'wood' | 'stone' | undefined;
+            const baseGains = computeBaseGains(a, b, barter, season);
+            if (baseGains.gainA <= 0.18 || baseGains.gainB <= 0.18) {
+              const candidates: ('food' | 'wood' | 'stone')[] = [];
+              if (baseGains.gainA <= 0.18 && barter.giveB !== 'tool') {
+                candidates.push(barter.giveB);
+              }
+              if (baseGains.gainB <= 0.18 && barter.giveA !== 'tool') {
+                candidates.push(barter.giveA);
+              }
+              if (candidates.length > 0) {
+                let bestGood = candidates[0]!;
+                let bestLiq =
+                  a.goodLiquidity[bestGood] + b.goodLiquidity[bestGood];
+                for (let ci = 1; ci < candidates.length; ci++) {
+                  const g = candidates[ci]!;
+                  const liq = a.goodLiquidity[g] + b.goodLiquidity[g];
+                  if (liq > bestLiq) {
+                    bestLiq = liq;
+                    bestGood = g;
+                  }
+                }
+                isMediumTrade = true;
+                mediumGood = bestGood;
+                a.goodLiquidity[bestGood] = clampLiquidity(
+                  a.goodLiquidity[bestGood] + 0.04
+                );
+                b.goodLiquidity[bestGood] = clampLiquidity(
+                  b.goodLiquidity[bestGood] + 0.04
+                );
+              }
+            }
+            a.recentBarterFailures = clamp(a.recentBarterFailures * 0.75, 0, 20);
+            b.recentBarterFailures = clamp(b.recentBarterFailures * 0.75, 0, 20);
+
             recordMemory(
               a.memories,
               {
@@ -152,65 +471,134 @@ export function resolveLocalInteractions(
             events.push({
               type: 'trade',
               isBarter: true,
+              isMediumTrade,
+              mediumGood,
               actorIds: [a.id, b.id],
               location: { x: a.x, y: a.y },
               summary: `${a.id} traded ${barter.qtyA} ${barter.giveA} for ${barter.qtyB} ${barter.giveB} with ${b.id}`,
-              cause: `bilateral_barter: ${a.id}(+${barter.gainA.toFixed(2)}) ${b.id}(+${barter.gainB.toFixed(2)})`,
+              cause: isMediumTrade && mediumGood
+                ? `emergent_medium_trade(${mediumGood}): ${a.id}(+${barter.gainA.toFixed(2)}) ${b.id}(+${barter.gainB.toFixed(2)})`
+                : `bilateral_barter: ${a.id}(+${barter.gainA.toFixed(2)}) ${b.id}(+${barter.gainB.toFixed(2)})`,
             });
           } else {
-            // 1. Share Food (directed utility scaled by cooperation and trust)
-            const tryShare = (giver: AgentState, receiver: AgentState): boolean => {
-              if (giver.inventoryFood < 2 || receiver.hunger < 55) return false;
-              const utility = computeShareUtility(giver, receiver.id);
-              if (utility <= 0.28 || !prng.chance(clamp(utility, 0.05, 0.9))) return false;
+            // Barter friction recorded when both hold complementary surpluses
+            if (barterEligible) {
+              const aInfo = findSurplusDesire(a, season);
+              const bInfo = findSurplusDesire(b, season);
+              if (
+                aInfo &&
+                bInfo &&
+                !(
+                  aInfo.desires === bInfo.surplus &&
+                  bInfo.desires === aInfo.surplus
+                )
+              ) {
+                a.recentBarterFailures = clamp(
+                  a.recentBarterFailures + 1,
+                  0,
+                  20
+                );
+                b.recentBarterFailures = clamp(
+                  b.recentBarterFailures + 1,
+                  0,
+                  20
+                );
 
-              const receiverCap = Math.max(0, getMaxInventoryFood(receiver) - receiver.inventoryFood);
-              const transfer = Math.min(receiverCap, giver.inventoryFood - 1.0, 2.0);
-              if (transfer <= 0.1) return false;
+                let aLearned: 'food' | 'wood' | 'stone' = 'food';
+                let aBestMu = computeBaseMarginalUtility(b, 'food', season);
+                let bLearned: 'food' | 'wood' | 'stone' = 'food';
+                let bBestMu = computeBaseMarginalUtility(a, 'food', season);
+                for (const g of BULK_GOOD_LIST) {
+                  const muB = computeBaseMarginalUtility(b, g, season);
+                  if (muB > aBestMu) {
+                    aBestMu = muB;
+                    aLearned = g;
+                  }
+                  const muA = computeBaseMarginalUtility(a, g, season);
+                  if (muA > bBestMu) {
+                    bBestMu = muA;
+                    bLearned = g;
+                  }
+                }
+                a.goodLiquidity[aLearned] = clampLiquidity(
+                  a.goodLiquidity[aLearned] + 0.035
+                );
+                b.goodLiquidity[bLearned] = clampLiquidity(
+                  b.goodLiquidity[bLearned] + 0.035
+                );
 
-              giver.inventoryFood -= transfer;
-              receiver.inventoryFood += transfer;
-              adjustPeerTrust(receiver, giver.id, 0.25, aliveSet);
-              adjustPeerTrust(giver, receiver.id, 0.08, aliveSet);
+                if (
+                  (a.trust[b.id] ?? 0) >= 0.25 &&
+                  (b.trust[a.id] ?? 0) >= 0.25
+                ) {
+                  for (const g of BULK_GOOD_LIST) {
+                    const mean = (a.goodLiquidity[g] + b.goodLiquidity[g]) / 2;
+                    a.goodLiquidity[g] = clampLiquidity(
+                      a.goodLiquidity[g] + (mean - a.goodLiquidity[g]) * 0.1
+                    );
+                    b.goodLiquidity[g] = clampLiquidity(
+                      b.goodLiquidity[g] + (mean - b.goodLiquidity[g]) * 0.1
+                    );
+                  }
+                }
+              }
+            }
 
-              recordMemory(
-                receiver.memories,
-                {
-                  kind: 'social_event',
-                  tick,
-                  x: receiver.x,
-                  y: receiver.y,
-                  subjectId: giver.id,
-                  valence: 0.75,
-                },
-                nextMemoryId
-              );
-              recordMemory(
-                giver.memories,
-                {
-                  kind: 'social_event',
-                  tick,
-                  x: giver.x,
-                  y: giver.y,
-                  subjectId: receiver.id,
-                  valence: 0.4,
-                },
-                nextMemoryId
-              );
+            // 1. Share Food (blocked between ostracized pairs)
+            if (!pairOstracized) {
+              const tryShare = (giver: AgentState, receiver: AgentState): boolean => {
+                if (giver.inventoryFood < 2 || receiver.hunger < 55) return false;
+                const utility = computeShareUtility(giver, receiver.id);
+                if (utility <= 0.28 || !prng.chance(clamp(utility, 0.05, 0.9))) return false;
 
-              events.push({
-                type: 'trade',
-                isBarter: false,
-                actorIds: [giver.id, receiver.id],
-                location: { x: giver.x, y: giver.y },
-                summary: `${giver.id} shared ${transfer.toFixed(2)} food with ${receiver.id}`,
-                cause: `Cooperative sharing (utility=${utility.toFixed(2)}, trust=${(giver.trust[receiver.id] ?? 0).toFixed(2)})`,
-              });
-              return true;
-            };
+                const receiverCap = Math.max(0, getMaxInventoryFood(receiver) - receiver.inventoryFood);
+                const transfer = Math.min(receiverCap, giver.inventoryFood - 1.0, 2.0);
+                if (transfer <= 0.1) return false;
 
-            if (!tryShare(a, b)) {
-              tryShare(b, a);
+                giver.inventoryFood -= transfer;
+                receiver.inventoryFood += transfer;
+                adjustPeerTrust(receiver, giver.id, 0.25, aliveSet);
+                adjustPeerTrust(giver, receiver.id, 0.08, aliveSet);
+
+                recordMemory(
+                  receiver.memories,
+                  {
+                    kind: 'social_event',
+                    tick,
+                    x: receiver.x,
+                    y: receiver.y,
+                    subjectId: giver.id,
+                    valence: 0.75,
+                  },
+                  nextMemoryId
+                );
+                recordMemory(
+                  giver.memories,
+                  {
+                    kind: 'social_event',
+                    tick,
+                    x: giver.x,
+                    y: giver.y,
+                    subjectId: receiver.id,
+                    valence: 0.4,
+                  },
+                  nextMemoryId
+                );
+
+                events.push({
+                  type: 'trade',
+                  isBarter: false,
+                  actorIds: [giver.id, receiver.id],
+                  location: { x: giver.x, y: giver.y },
+                  summary: `${giver.id} shared ${transfer.toFixed(2)} food with ${receiver.id}`,
+                  cause: `Cooperative sharing (utility=${utility.toFixed(2)}, trust=${(giver.trust[receiver.id] ?? 0).toFixed(2)})`,
+                });
+                return true;
+              };
+
+              if (!tryShare(a, b)) {
+                tryShare(b, a);
+              }
             }
           }
 
@@ -295,6 +683,7 @@ export function resolveLocalInteractions(
 
             events.push({
               type: 'conflict',
+              isTheft: true,
               actorIds: [thief.id, victim.id],
               location: { x: thief.x, y: thief.y },
               summary: `${thief.id} stole ${stolen.toFixed(2)} food from ${victim.id}`,
@@ -311,6 +700,7 @@ export function resolveLocalInteractions(
           const trustAB = a.trust[b.id] ?? 0;
           const trustBA = b.trust[a.id] ?? 0;
           if (
+            !pairOstracized &&
             trustAB >= -0.1 &&
             trustBA >= -0.1 &&
             a.traits.cooperation > 0.3 &&
@@ -348,14 +738,17 @@ export function resolveLocalInteractions(
             }
           };
 
-          tryTeach(a, b);
-          tryTeach(b, a);
+          if (!pairOstracized) {
+            tryTeach(a, b);
+            tryTeach(b, a);
+          }
 
           // 5. Reproduction (no scripted population caps; requires caloric surplus)
           const aAge = a.ageTicks / ticksPerYear;
           const bAge = b.ageTicks / ticksPerYear;
           const mutualTrust = Math.min(a.trust[b.id] ?? 0, b.trust[a.id] ?? 0);
           if (
+            !pairOstracized &&
             aAge >= 16 &&
             aAge <= 45 &&
             bAge >= 16 &&
@@ -436,6 +829,21 @@ export function resolveLocalInteractions(
               usedSkillsThisSeason: createEmptyUsedSkills(),
               knownDiscoveries: [],
               memories: [],
+              normRespect: clamp(
+                (a.normRespect + b.normRespect) / 2 +
+                  prng.nextFloat(-0.08, 0.08),
+                0,
+                1
+              ),
+              lastDisputeTick: -30,
+              lastStoreTick: -20,
+              recentBarterFailures: 0,
+              goodLiquidity: {
+                food: 0.25,
+                wood: 0.20,
+                stone: 0.15,
+              },
+              plotHarvestStreak: null,
             };
 
             // Kinship prior: +0.55 mutual trust between parents and child

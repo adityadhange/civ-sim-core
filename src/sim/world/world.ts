@@ -3,12 +3,17 @@ import type { PRNG } from '../prng.js';
 
 export const MAX_PLANTED_SEEDS = 3.0;
 export const MIN_SOIL_FERTILITY = 0.3;
+export const MAX_TILE_CACHE_FOOD = 8.0;
+export const MAX_TILE_CACHE_WOOD = 6.0;
+export const MAX_TILE_CACHE_STONE = 4.0;
+export const MARKER_DECAY_PER_TICK = 0.00035;
 
 export interface TileState extends TileSnapshot {
   elevation: number;
   moisture: number;
   baseMaxFoodStock: number;
   maxWoodStock: number;
+  markerTick: number;
 }
 
 export interface ResourceLedger {
@@ -305,6 +310,12 @@ export function createWorld(width: number, height: number, seed: number, prng: P
         soilFertility: biomeBaseFertility(biome),
         elevation: elev,
         moisture: moist,
+        markerStrength: 0,
+        markerAgentId: null,
+        markerTick: 0,
+        cachedFood: 0,
+        cachedWood: 0,
+        cachedStone: 0,
       };
     }
   }
@@ -457,7 +468,25 @@ export function stepWorldEcology(world: WorldState, season: Season): void {
       }
     }
 
-    // 6. Slow wood regeneration toward initial forest/biome cap (stone is non-renewable)
+    // 6. Physical plot marker decay (slowly fades over ~8 simulated years)
+    if (tile.markerStrength > 0) {
+      tile.markerStrength -= MARKER_DECAY_PER_TICK;
+      if (tile.markerStrength < 0.05) {
+        tile.markerStrength = 0;
+        tile.markerAgentId = null;
+      }
+    }
+
+    // 7. Physical food cache spoilage (much slower than carried inventory)
+    if (tile.cachedFood > 0) {
+      const cacheRate =
+        world.activeCatalyst?.type === 'harsh_winter' ? 0.0007 : 0.0004;
+      const spoiled = Math.min(tile.cachedFood, tile.cachedFood * cacheRate);
+      tile.cachedFood -= spoiled;
+      world.ledger.decayedFood += spoiled;
+    }
+
+    // 8. Slow wood regeneration toward initial forest/biome cap (stone is non-renewable)
     if (tile.maxWoodStock > 0 && tile.woodStock < tile.maxWoodStock && regenMult > 0) {
       const woodHeadroom = tile.maxWoodStock - tile.woodStock;
       const woodGrowth = Math.min(

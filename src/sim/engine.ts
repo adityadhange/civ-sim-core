@@ -1,9 +1,13 @@
 import {
+  adjustPeerTrust,
+  clamp,
   createAgent,
+  PERCEPTION_RADIUS,
   stepAgentBiologyAndUtility,
   toAgentSnapshot,
   type AgentState,
 } from './agents/agent.js';
+import { recordMemory } from './agents/memory.js';
 import {
   computeSpecializationIndex,
   decayUnusedSkills,
@@ -13,12 +17,22 @@ import type {
   HistoricalEvent,
   ISimulationEngine,
   Season,
+  SettlementSnapshot,
   WorldConfig,
   WorldSnapshot,
 } from './contract.js';
-import { getActiveKnowledgeTypes } from './emergence/emergence.js';
-import { cloneAgents, cloneWorldState, HistoryLedger } from './history/history.js';
+import {
+  getActiveKnowledgeTypes,
+  trackSettlementClusters,
+} from './emergence/emergence.js';
+import {
+  cloneAgents,
+  cloneSettlements,
+  cloneWorldState,
+  HistoryLedger,
+} from './history/history.js';
 import { resolveLocalInteractions } from './interactions/interactions.js';
+import { isLocallyOstracizedByPeers } from './interactions/norms.js';
 import { createPRNG, type PRNG } from './prng.js';
 import {
   createWorld,
@@ -74,6 +88,21 @@ export class SimulationEngine implements ISimulationEngine {
   private toolsBroken = 0;
   private agricultureEventsCount = 0;
   private knowledgeLossesCount = 0;
+  private mediatedDisputesCount = 0;
+  private retaliationsCount = 0;
+  private trespassEventsCount = 0;
+  private mediumTradesCount = 0;
+  private mediumUsageCounts: { food: number; wood: number; stone: number } = {
+    food: 0,
+    wood: 0,
+    stone: 0,
+  };
+  private settlements: SettlementSnapshot[] = [];
+  private nextSettlementSeq = 1;
+  private recentMediumTradesByLocation: Record<
+    string,
+    { food: number; wood: number; stone: number }
+  > = {};
   private previousActiveSkills: string[] = [];
 
   constructor(config?: Partial<WorldConfig>) {
@@ -178,6 +207,13 @@ export class SimulationEngine implements ISimulationEngine {
       toolsBroken: this.toolsBroken,
       agricultureEventsCount: this.agricultureEventsCount,
       knowledgeLossesCount: this.knowledgeLossesCount,
+      mediatedDisputesCount: this.mediatedDisputesCount,
+      retaliationsCount: this.retaliationsCount,
+      trespassEventsCount: this.trespassEventsCount,
+      mediumTradesCount: this.mediumTradesCount,
+      mediumUsageCounts: { ...this.mediumUsageCounts },
+      settlements: cloneSettlements(this.settlements),
+      nextSettlementSeq: this.nextSettlementSeq,
       previousActiveSkills: this.previousActiveSkills,
       world: this.world,
       agents: this.agents,
@@ -214,6 +250,50 @@ export class SimulationEngine implements ISimulationEngine {
         : 0;
     const activeKnowledgeTypes = getActiveKnowledgeTypes(this.agents);
 
+    const cachedFoodTotal = this.world.tiles.reduce(
+      (s, t) => s + t.cachedFood,
+      0
+    );
+    let ostracizedCount = 0;
+    for (const a of living) {
+      if (isLocallyOstracizedByPeers(a.id, living, a.x, a.y)) {
+        ostracizedCount += 1;
+      }
+    }
+    let largestSettlementSize = 0;
+    let longestSettlementAgeYears = 0;
+    for (const s of this.settlements) {
+      if (s.memberCount > largestSettlementSize) {
+        largestSettlementSize = s.memberCount;
+      }
+      if (s.ageYears > longestSettlementAgeYears) {
+        longestSettlementAgeYears = s.ageYears;
+      }
+    }
+    const mediumTotal =
+      this.mediumUsageCounts.food +
+      this.mediumUsageCounts.wood +
+      this.mediumUsageCounts.stone;
+    let dominantExchangeMedium: 'none' | 'food' | 'wood' | 'stone' = 'none';
+    if (mediumTotal >= 5) {
+      const goods: readonly ('food' | 'wood' | 'stone')[] = [
+        'food',
+        'wood',
+        'stone',
+      ];
+      let topGood: 'food' | 'wood' | 'stone' = 'food';
+      let topCount = -1;
+      for (const g of goods) {
+        if (this.mediumUsageCounts[g] > topCount) {
+          topCount = this.mediumUsageCounts[g];
+          topGood = g;
+        }
+      }
+      if (topCount / mediumTotal >= 0.45) {
+        dominantExchangeMedium = topGood;
+      }
+    }
+
     this.history.recordTelemetry({
       year: this.currentYear,
       season: this.currentSeason,
@@ -236,6 +316,16 @@ export class SimulationEngine implements ISimulationEngine {
       toolsCrafted: this.toolsCrafted,
       toolsBroken: this.toolsBroken,
       specializationIndex: Number(computeSpecializationIndex(this.agents).toFixed(3)),
+      cachedFoodTotal: Number(cachedFoodTotal.toFixed(3)),
+      trespassEventsCount: this.trespassEventsCount,
+      mediatedDisputesCount: this.mediatedDisputesCount,
+      retaliationsCount: this.retaliationsCount,
+      ostracizedCount,
+      settlementCount: this.settlements.length,
+      largestSettlementSize,
+      longestSettlementAgeYears,
+      mediumTradesCount: this.mediumTradesCount,
+      dominantExchangeMedium,
     });
   }
 
@@ -268,8 +358,75 @@ export class SimulationEngine implements ISimulationEngine {
         this.ticksPerYear,
         this.prng,
         this.nextMemoryId,
-        this.nextToolId
+        this.nextToolId,
+        this.agents
       );
+
+      if (outcome.trespassEvent) {
+        this.trespassEventsCount += 1;
+        const ev = outcome.trespassEvent;
+        const owner = this.agents.find((a) => a.id === ev.ownerId);
+        if (
+          owner &&
+          owner.alive &&
+          Math.abs(owner.x - ev.x) + Math.abs(owner.y - ev.y) <=
+            PERCEPTION_RADIUS
+        ) {
+          const aliveSet = new Set(
+            this.agents.filter((a) => a.alive).map((a) => a.id)
+          );
+          adjustPeerTrust(owner, agent.id, -0.45, aliveSet);
+          recordMemory(
+            owner.memories,
+            {
+              kind: 'social_event',
+              tick: this.tick,
+              x: ev.x,
+              y: ev.y,
+              subjectId: agent.id,
+              valence: -0.85,
+            },
+            this.nextMemoryId
+          );
+          for (const w of this.agents) {
+            if (!w.alive || w.id === agent.id || w.id === owner.id) continue;
+            if (
+              Math.abs(w.x - ev.x) + Math.abs(w.y - ev.y) >
+              PERCEPTION_RADIUS
+            ) {
+              continue;
+            }
+            adjustPeerTrust(
+              w,
+              agent.id,
+              -0.25 * (0.5 + w.normRespect),
+              aliveSet
+            );
+            recordMemory(
+              w.memories,
+              {
+                kind: 'social_event',
+                tick: this.tick,
+                x: ev.x,
+                y: ev.y,
+                subjectId: agent.id,
+                valence: -0.55,
+              },
+              this.nextMemoryId
+            );
+          }
+          this.history.recordEvent({
+            tick: this.tick,
+            year,
+            season,
+            type: 'norm',
+            actorIds: [agent.id, ev.ownerId],
+            location: { x: ev.x, y: ev.y },
+            summary: `${agent.id} trespassed on ${ev.ownerId}'s plot at (${ev.x}, ${ev.y}) and took ${ev.taken.toFixed(2)} food`,
+            cause: `property_trespass: marker=${ev.source}, utility=${ev.utility.toFixed(2)}, normRespect=${ev.normRespect.toFixed(2)}`,
+          });
+        }
+      }
 
       if (outcome.discovery) {
         this.history.recordEvent({
@@ -358,8 +515,27 @@ export class SimulationEngine implements ISimulationEngine {
         } else {
           this.sharesCount += 1;
         }
+        if (evt.isMediumTrade && evt.mediumGood) {
+          this.mediumTradesCount += 1;
+          this.mediumUsageCounts[evt.mediumGood] += 1;
+          const key = `${evt.location.x},${evt.location.y}`;
+          const counts = this.recentMediumTradesByLocation[key] ?? {
+            food: 0,
+            wood: 0,
+            stone: 0,
+          };
+          counts[evt.mediumGood] += 1;
+          this.recentMediumTradesByLocation[key] = counts;
+        }
       }
-      if (evt.type === 'conflict') this.theftsCount += 1;
+      if (evt.type === 'conflict') {
+        if (evt.isRetaliation) {
+          this.retaliationsCount += 1;
+        } else {
+          this.theftsCount += 1;
+        }
+      }
+      if (evt.isMediated) this.mediatedDisputesCount += 1;
 
       this.history.recordEvent({
         tick: this.tick,
@@ -382,13 +558,65 @@ export class SimulationEngine implements ISimulationEngine {
     }
     this.previousActiveSkills = currentSkills;
 
-    // Seasonal skill decay, telemetry & annual keyframe
+    // Seasonal skill decay, exchange-medium decay, derived settlements, telemetry & keyframe
     if (season !== prevSeason) {
+      const baseLiquidity = { food: 0.25, wood: 0.2, stone: 0.15 } as const;
       for (const agent of this.agents) {
         if (agent.alive) {
           decayUnusedSkills(agent.skills, agent.usedSkillsThisSeason);
+          for (const g of ['food', 'wood', 'stone'] as const) {
+            agent.goodLiquidity[g] =
+              0.97 * agent.goodLiquidity[g] + 0.03 * baseLiquidity[g];
+          }
+          agent.recentBarterFailures = clamp(
+            agent.recentBarterFailures * 0.85,
+            0,
+            20
+          );
         }
       }
+
+      const yearChanged = year !== prevYear;
+      const tracked = trackSettlementClusters(
+        this.agents,
+        this.world,
+        this.settlements,
+        this.nextSettlementSeq,
+        yearChanged,
+        this.recentMediumTradesByLocation
+      );
+      for (const id of tracked.newlyEstablishedIds) {
+        const s = tracked.settlements.find((st) => st.id === id);
+        if (!s) continue;
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'settlement',
+          actorIds: [...s.memberIds],
+          location: { x: s.x, y: s.y },
+          summary: `${s.id} became established at (${s.x}, ${s.y}) with ${s.memberCount} members`,
+          cause: `emergent_settlement: age=${s.ageYears}y, members=${s.memberCount}, focus=${s.dominantFocus}`,
+        });
+      }
+      for (const id of tracked.dissolvedIds) {
+        const prior = this.settlements.find((st) => st.id === id);
+        if (!prior || prior.status !== 'established') continue;
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'settlement',
+          actorIds: [...prior.memberIds],
+          location: { x: prior.x, y: prior.y },
+          summary: `${prior.id} dissolved at (${prior.x}, ${prior.y})`,
+          cause: `settlement_dissolved: age=${prior.ageYears}y, peak=${prior.peakMemberCount}`,
+        });
+      }
+      this.settlements = tracked.settlements;
+      this.nextSettlementSeq = tracked.nextSettlementSeq;
+      this.recentMediumTradesByLocation = {};
+
       this.recordCurrentTelemetry();
     }
     if (year !== prevYear) {
@@ -417,10 +645,23 @@ export class SimulationEngine implements ISimulationEngine {
         plantedSeeds: Number(t.plantedSeeds.toFixed(3)),
         cultivation: Number(t.cultivation.toFixed(3)),
         soilFertility: Number(t.soilFertility.toFixed(3)),
+        markerStrength: Number(t.markerStrength.toFixed(4)),
+        markerAgentId: t.markerAgentId,
+        cachedFood: Number(t.cachedFood.toFixed(3)),
+        cachedWood: Number(t.cachedWood.toFixed(3)),
+        cachedStone: Number(t.cachedStone.toFixed(3)),
       })),
-      agents: this.agents.map((a) => toAgentSnapshot(a, this.ticksPerYear)),
+      agents: (() => {
+        const living = this.agents.filter((o) => o.alive);
+        return this.agents.map((a) => {
+          const ostracizedLocally =
+            a.alive && isLocallyOstracizedByPeers(a.id, living, a.x, a.y);
+          return toAgentSnapshot(a, this.ticksPerYear, ostracizedLocally);
+        });
+      })(),
       recentEvents: this.history.events.slice(-50),
       telemetry: [...this.history.telemetry],
+      settlements: cloneSettlements(this.settlements),
       availableKeyframeYears: this.history.getAvailableKeyframeYears(),
     };
   }
@@ -449,6 +690,14 @@ export class SimulationEngine implements ISimulationEngine {
     this.toolsBroken = frame.toolsBroken;
     this.agricultureEventsCount = frame.agricultureEventsCount;
     this.knowledgeLossesCount = frame.knowledgeLossesCount;
+    this.mediatedDisputesCount = frame.mediatedDisputesCount;
+    this.retaliationsCount = frame.retaliationsCount;
+    this.trespassEventsCount = frame.trespassEventsCount;
+    this.mediumTradesCount = frame.mediumTradesCount;
+    this.mediumUsageCounts = { ...frame.mediumUsageCounts };
+    this.settlements = cloneSettlements(frame.settlements);
+    this.nextSettlementSeq = frame.nextSettlementSeq;
+    this.recentMediumTradesByLocation = {};
     this.previousActiveSkills = [...frame.previousActiveSkills];
     this.world = cloneWorldState(frame.world);
     this.agents = cloneAgents(frame.agents);
@@ -503,7 +752,10 @@ export class SimulationEngine implements ISimulationEngine {
     worldFood: number;
     agentFood: number;
   } {
-    const worldFood = this.world.tiles.reduce((s, t) => s + t.foodStock, 0);
+    const worldFood = this.world.tiles.reduce(
+      (s, t) => s + t.foodStock + t.cachedFood,
+      0
+    );
     const agentFood = this.agents.reduce((s, a) => s + a.inventoryFood, 0);
     return {
       ledger: { ...this.world.ledger },
@@ -517,9 +769,18 @@ export class SimulationEngine implements ISimulationEngine {
    */
   public getMultiResourceConservationTotals(): MultiResourceConservationTotals {
     const l = this.world.ledger;
-    const worldFood = this.world.tiles.reduce((s, t) => s + t.foodStock, 0);
-    const worldWood = this.world.tiles.reduce((s, t) => s + t.woodStock, 0);
-    const worldStone = this.world.tiles.reduce((s, t) => s + t.stoneStock, 0);
+    const worldFood = this.world.tiles.reduce(
+      (s, t) => s + t.foodStock + t.cachedFood,
+      0
+    );
+    const worldWood = this.world.tiles.reduce(
+      (s, t) => s + t.woodStock + t.cachedWood,
+      0
+    );
+    const worldStone = this.world.tiles.reduce(
+      (s, t) => s + t.stoneStock + t.cachedStone,
+      0
+    );
     const worldSeeds = this.world.tiles.reduce((s, t) => s + t.plantedSeeds, 0);
 
     const agentFood = this.agents.reduce((s, a) => s + a.inventoryFood, 0);
@@ -552,5 +813,9 @@ export class SimulationEngine implements ISimulationEngine {
 
   public getInternalAgents(): AgentState[] {
     return this.agents;
+  }
+
+  public getInternalWorld(): WorldState {
+    return this.world;
   }
 }

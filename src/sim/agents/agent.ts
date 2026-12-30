@@ -6,6 +6,7 @@ import {
   isFertileBiome,
   isWalkableBiome,
   MAX_PLANTED_SEEDS,
+  MAX_TILE_CACHE_FOOD,
   recomputeTileMaxFoodStock,
   type TileState,
   type WorldState,
@@ -14,10 +15,14 @@ import {
   decayMemories,
   findStrongestCropPlotMemory,
   findStrongestResourceMemory,
+  hasPlotClaimAt,
   hasRecentHazardAt,
+  MAX_MEMORY_ENTRIES,
   recordMemory,
+  MEMORY_MIN_STRENGTH,
   type MemoryEntry,
 } from './memory.js';
+import { isOstracizedBy } from '../interactions/norms.js';
 import {
   createEmptyActionCounts,
   createEmptyUsedSkills,
@@ -80,8 +85,16 @@ export interface AgentState {
   usedSkillsThisSeason: UsedSkillsFlags;
   knownDiscoveries: string[];
   memories: MemoryEntry[];
+  normRespect: number; // [0, 1]
+  lastDisputeTick: number;
+  lastStoreTick: number;
+  recentBarterFailures: number; // [0, 20]
+  goodLiquidity: { food: number; wood: number; stone: number }; // [0.05, 1.0]
+  plotHarvestStreak: { x: number; y: number; count: number } | null;
   deathCause?: 'starvation' | 'old_age' | 'conflict';
 }
+
+export const BASE_GOOD_LIQUIDITY = { food: 0.25, wood: 0.20, stone: 0.15 } as const;
 
 export function clamp(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
@@ -173,10 +186,24 @@ export function createAgent(
     usedSkillsThisSeason: createEmptyUsedSkills(),
     knownDiscoveries: [],
     memories: [],
+    normRespect: prng.nextFloat(0.2, 0.9),
+    lastDisputeTick: -30,
+    lastStoreTick: -20,
+    recentBarterFailures: 0,
+    goodLiquidity: {
+      food: BASE_GOOD_LIQUIDITY.food,
+      wood: BASE_GOOD_LIQUIDITY.wood,
+      stone: BASE_GOOD_LIQUIDITY.stone,
+    },
+    plotHarvestStreak: null,
   };
 }
 
-export function toAgentSnapshot(agent: AgentState, ticksPerYear: number): AgentSnapshot {
+export function toAgentSnapshot(
+  agent: AgentState,
+  ticksPerYear: number,
+  ostracizedLocally = false
+): AgentSnapshot {
   return {
     id: agent.id,
     x: agent.x,
@@ -211,6 +238,14 @@ export function toAgentSnapshot(agent: AgentState, ticksPerYear: number): AgentS
     parentIds: [...agent.parentIds],
     reputation: Number(agent.reputation.toFixed(3)),
     memoryCount: agent.memories.length,
+    normRespect: Number(agent.normRespect.toFixed(3)),
+    ostracizedLocally,
+    recentBarterFailures: Number(agent.recentBarterFailures.toFixed(3)),
+    goodLiquidity: {
+      food: Number(agent.goodLiquidity.food.toFixed(3)),
+      wood: Number(agent.goodLiquidity.wood.toFixed(3)),
+      stone: Number(agent.goodLiquidity.stone.toFixed(3)),
+    },
   };
 }
 
@@ -243,6 +278,17 @@ export function perceiveLocalTiles(world: WorldState, agent: AgentState): TileSt
   return visible;
 }
 
+const TILE_INDEX_SIZE = 131072;
+const tileIndexEntries: (MemoryEntry | undefined)[] = new Array(TILE_INDEX_SIZE);
+const tileIndexStamps = new Int32Array(TILE_INDEX_SIZE);
+let tileIndexGeneration = 0;
+
+function tileMemKey(x: number, y: number, kindCode: number): number {
+  const key = (y * 512 + x) * 2 + kindCode;
+  if (key < 0 || key >= TILE_INDEX_SIZE) return -1;
+  return key;
+}
+
 export function updateAgentMemoryFromPerception(
   agent: AgentState,
   visibleTiles: TileState[],
@@ -253,22 +299,61 @@ export function updateAgentMemoryFromPerception(
     agent.memories = decayMemories(agent.memories);
   }
 
-  for (const tile of visibleTiles) {
+  // Generation-stamped flat index: O(memory) build, O(1) per visible tile.
+  tileIndexGeneration += 1;
+  if (tileIndexGeneration >= 0x7fffffff) {
+    tileIndexStamps.fill(0);
+    tileIndexGeneration = 1;
+  }
+  const gen = tileIndexGeneration;
+  for (let i = 0; i < agent.memories.length; i++) {
+    const m = agent.memories[i]!;
+    if (m.subjectId === undefined) {
+      if (m.kind === 'resource_site') {
+        const key = tileMemKey(m.x, m.y, 0);
+        if (key >= 0) {
+          tileIndexEntries[key] = m;
+          tileIndexStamps[key] = gen;
+        }
+      } else if (m.kind === 'crop_plot') {
+        const key = tileMemKey(m.x, m.y, 1);
+        if (key >= 0) {
+          tileIndexEntries[key] = m;
+          tileIndexStamps[key] = gen;
+        }
+      }
+    }
+  }
+
+  for (let ti = 0; ti < visibleTiles.length; ti++) {
+    const tile = visibleTiles[ti]!;
     if (!isWalkableBiome(tile.biome)) continue;
 
     if (tile.foodStock >= 2.5) {
       const valence = clamp(tile.foodStock / Math.max(1, tile.maxFoodStock), 0.1, 1);
-      recordMemory(
-        agent.memories,
-        {
+      const key = tileMemKey(tile.x, tile.y, 0);
+      if (key >= 0 && tileIndexStamps[key] === gen) {
+        const existing = tileIndexEntries[key]!;
+        existing.tick = tick;
+        existing.valence = valence;
+        existing.strength = 1.0;
+      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+        const entry: MemoryEntry = {
+          id: nextMemoryId(),
           kind: 'resource_site',
           tick,
           x: tile.x,
           y: tile.y,
+          subjectId: undefined,
           valence,
-        },
-        nextMemoryId
-      );
+          strength: 1.0,
+        };
+        agent.memories.push(entry);
+        if (key >= 0) {
+          tileIndexEntries[key] = entry;
+          tileIndexStamps[key] = gen;
+        }
+      }
     }
 
     if (
@@ -281,17 +366,29 @@ export function updateAgentMemoryFromPerception(
         0.2,
         1.0
       );
-      recordMemory(
-        agent.memories,
-        {
+      const key = tileMemKey(tile.x, tile.y, 1);
+      if (key >= 0 && tileIndexStamps[key] === gen) {
+        const existing = tileIndexEntries[key]!;
+        existing.tick = tick;
+        existing.valence = valence;
+        existing.strength = 1.0;
+      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+        const entry: MemoryEntry = {
+          id: nextMemoryId(),
           kind: 'crop_plot',
           tick,
           x: tile.x,
           y: tile.y,
+          subjectId: undefined,
           valence,
-        },
-        nextMemoryId
-      );
+          strength: 1.0,
+        };
+        agent.memories.push(entry);
+        if (key >= 0) {
+          tileIndexEntries[key] = entry;
+          tileIndexStamps[key] = gen;
+        }
+      }
     }
   }
 }
@@ -405,6 +502,77 @@ export interface AgentTickOutcome {
   craftedTool?: { tool: ToolItem };
   brokenTools?: ToolItem[];
   agricultureEvent?: { x: number; y: number; cultivation: number; sown: number };
+  trespassEvent?: {
+    ownerId: string;
+    x: number;
+    y: number;
+    taken: number;
+    source: 'cache' | 'plot';
+    utility: number;
+    normRespect: number;
+  };
+}
+
+function reinforcePlotClaim(
+  agent: AgentState,
+  tile: TileState,
+  tick: number,
+  nextMemoryId: () => string
+): void {
+  if (!isFertileBiome(tile.biome)) return;
+  const valence = clamp(
+    0.45 + tile.cultivation * 0.45 + (tile.cachedFood > 0 ? 0.2 : 0),
+    0.4,
+    1.0
+  );
+  recordMemory(
+    agent.memories,
+    {
+      kind: 'plot_claim',
+      tick,
+      x: tile.x,
+      y: tile.y,
+      valence,
+    },
+    nextMemoryId
+  );
+  if (
+    tile.markerAgentId === null ||
+    tile.markerAgentId === agent.id ||
+    tile.markerStrength < 0.2
+  ) {
+    tile.markerAgentId = agent.id;
+    tile.markerStrength = Math.min(1, tile.markerStrength + 0.18);
+    tile.markerTick = tick;
+  }
+}
+
+function notePlotHarvestOrRest(
+  agent: AgentState,
+  tile: TileState | undefined,
+  tick: number,
+  nextMemoryId: () => string
+): void {
+  if (!tile || !isFertileBiome(tile.biome)) {
+    agent.plotHarvestStreak = null;
+    return;
+  }
+  if (!(tile.cultivation >= 0.1 || tile.cachedFood > 0)) {
+    agent.plotHarvestStreak = null;
+    return;
+  }
+  if (
+    agent.plotHarvestStreak &&
+    agent.plotHarvestStreak.x === tile.x &&
+    agent.plotHarvestStreak.y === tile.y
+  ) {
+    agent.plotHarvestStreak.count += 1;
+  } else {
+    agent.plotHarvestStreak = { x: tile.x, y: tile.y, count: 1 };
+  }
+  if (agent.plotHarvestStreak.count >= 2) {
+    reinforcePlotClaim(agent, tile, tick, nextMemoryId);
+  }
 }
 
 export function stepAgentBiologyAndUtility(
@@ -415,7 +583,8 @@ export function stepAgentBiologyAndUtility(
   ticksPerYear: number,
   prng: PRNG,
   nextMemoryId: () => string,
-  nextToolId: () => string = () => `tool_tmp_${tick}`
+  nextToolId: () => string = () => `tool_tmp_${tick}`,
+  allAgents: readonly AgentState[] = []
 ): AgentTickOutcome {
   const outcome: AgentTickOutcome = {};
   if (!agent.alive) return outcome;
@@ -527,6 +696,66 @@ export function stepAgentBiologyAndUtility(
         autumnCaution
       : 0;
 
+  // Memory-backed property cache affordances (no ownership locks)
+  const canStoreCache =
+    currentTile !== undefined &&
+    isFertileBiome(currentTile.biome) &&
+    agent.hunger < 45 &&
+    agent.inventoryFood >= 5.2 &&
+    tick - agent.lastStoreTick >= 10 &&
+    currentTile.cachedFood < MAX_TILE_CACHE_FOOD - 0.5 &&
+    (currentTile.markerAgentId === null ||
+      currentTile.markerAgentId === agent.id ||
+      (agent.trust[currentTile.markerAgentId] ?? 0) >= 0.35);
+  const storeCacheScore = canStoreCache
+    ? 0.58 +
+      (season === 'winter' ? 0.16 : 0.1) +
+      Math.min(0.2, (agent.inventoryFood - 5.2) * 0.05)
+    : 0;
+
+  const canWithdrawAuthorized =
+    currentTile !== undefined &&
+    isFertileBiome(currentTile.biome) &&
+    currentTile.cachedFood > 0.2 &&
+    (agent.hunger >= 50 ||
+      (season === 'winter' && agent.inventoryFood < 3.5)) &&
+    (currentTile.markerAgentId === null ||
+      currentTile.markerAgentId === agent.id ||
+      (agent.trust[currentTile.markerAgentId] ?? 0) >= 0.35 ||
+      hasPlotClaimAt(agent.memories, currentTile.x, currentTile.y));
+  const withdrawCacheScore =
+    canWithdrawAuthorized && maxInv - agent.inventoryFood > 0.05
+      ? 0.62 + (agent.hunger / 100) * 0.55 + (season === 'winter' ? 0.12 : 0)
+      : 0;
+
+  const ownerIdForTrespass =
+    currentTile && currentTile.markerAgentId !== null
+      ? currentTile.markerAgentId
+      : null;
+  const trespassEligible =
+    currentTile !== undefined &&
+    isFertileBiome(currentTile.biome) &&
+    currentTile.markerStrength >= 0.25 &&
+    ownerIdForTrespass !== null &&
+    ownerIdForTrespass !== agent.id &&
+    (agent.trust[ownerIdForTrespass] ?? 0) < 0.35 &&
+    (currentTile.cachedFood > 0.3 ||
+      (currentTile.cultivation >= 0.2 && currentTile.foodStock >= 0.5)) &&
+    !canWithdrawAuthorized &&
+    agent.hunger >= 60 &&
+    agent.inventoryFood < 2.0;
+  const trespassUtility = trespassEligible
+    ? clamp((agent.hunger - 45) / 55, 0, 1) * 0.55 +
+      agent.traits.aggression * 0.3 +
+      agent.traits.riskTolerance * 0.2 -
+      agent.normRespect * 0.55 -
+      (agent.trust[ownerIdForTrespass!] ?? 0) * 0.25
+    : 0;
+  const trespassScore =
+    trespassEligible && maxInv - agent.inventoryFood > 0.05
+      ? 0.5 + trespassUtility * 0.5
+      : 0;
+
   // Select highest-utility action
   type ActionChoice =
     | 'eat'
@@ -536,6 +765,9 @@ export function stepAgentBiologyAndUtility(
     | 'gather_stone'
     | 'craft_tool'
     | 'tend_plot'
+    | 'store_cache'
+    | 'withdraw_cache'
+    | 'trespass'
     | 'explore';
 
   let bestAction: ActionChoice = 'explore';
@@ -573,6 +805,18 @@ export function stepAgentBiologyAndUtility(
     bestAction = 'tend_plot';
     bestUtility = tendPlotScore;
   }
+  if (storeCacheScore > bestUtility && canStoreCache && currentTile) {
+    bestAction = 'store_cache';
+    bestUtility = storeCacheScore;
+  }
+  if (withdrawCacheScore > bestUtility && canWithdrawAuthorized && currentTile) {
+    bestAction = 'withdraw_cache';
+    bestUtility = withdrawCacheScore;
+  }
+  if (trespassScore > bestUtility && trespassEligible && currentTile) {
+    bestAction = 'trespass';
+    bestUtility = trespassScore;
+  }
 
   const recordBreak = (tool: ToolItem): void => {
     if (!outcome.brokenTools) outcome.brokenTools = [];
@@ -596,6 +840,7 @@ export function stepAgentBiologyAndUtility(
     if (agent.hunger < 55) {
       agent.health = clamp(agent.health + 0.3, 0, 100);
     }
+    notePlotHarvestOrRest(agent, currentTile, tick, nextMemoryId);
   } else if (bestAction === 'forage' && currentTile) {
     agent.currentAction = 'forage';
     const riverBonus =
@@ -633,6 +878,7 @@ export function stepAgentBiologyAndUtility(
         'foraging',
         agent.traits.curiosity
       );
+      notePlotHarvestOrRest(agent, currentTile, tick, nextMemoryId);
       tryAccidentalSeedDrop(agent, currentTile, world, prng);
     }
   } else if (bestAction === 'gather_wood' && currentTile) {
@@ -752,6 +998,8 @@ export function stepAgentBiologyAndUtility(
       nextMemoryId
     );
 
+    reinforcePlotClaim(agent, currentTile, tick, nextMemoryId);
+
     if (prevCultivation < 0.2 && currentTile.cultivation >= 0.2) {
       outcome.agricultureEvent = {
         x: currentTile.x,
@@ -759,6 +1007,70 @@ export function stepAgentBiologyAndUtility(
         cultivation: currentTile.cultivation,
         sown,
       };
+    }
+  } else if (bestAction === 'store_cache' && currentTile) {
+    agent.currentAction = 'store_cache';
+    const amount = Math.min(
+      1.5,
+      agent.inventoryFood - 4.0,
+      MAX_TILE_CACHE_FOOD - currentTile.cachedFood
+    );
+    if (amount > 0.001) {
+      agent.inventoryFood -= amount;
+      currentTile.cachedFood += amount;
+      reinforcePlotClaim(agent, currentTile, tick, nextMemoryId);
+      agent.lastStoreTick = tick;
+      agent.energy = clamp(agent.energy - 0.2, 0, 100);
+    }
+  } else if (bestAction === 'withdraw_cache' && currentTile) {
+    agent.currentAction = 'withdraw_cache';
+    const cap = Math.max(0, maxInv - agent.inventoryFood);
+    const amount = Math.min(cap, currentTile.cachedFood, 2.5);
+    if (amount > 0.001) {
+      currentTile.cachedFood -= amount;
+      agent.inventoryFood += amount;
+      agent.energy = clamp(agent.energy - 0.1, 0, 100);
+    }
+  } else if (bestAction === 'trespass' && currentTile && ownerIdForTrespass) {
+    agent.currentAction = 'idle';
+    if (
+      trespassUtility > 0.28 &&
+      prng.chance(clamp(trespassUtility * 0.5, 0.05, 0.65))
+    ) {
+      const cap = Math.max(0, maxInv - agent.inventoryFood);
+      let amount = 0;
+      let source: 'cache' | 'plot' = 'cache';
+      if (currentTile.cachedFood > 0.3) {
+        amount = Math.min(1.5, cap, currentTile.cachedFood);
+        source = 'cache';
+        if (amount > 0.001) {
+          currentTile.cachedFood -= amount;
+          agent.inventoryFood += amount;
+        }
+      } else if (
+        currentTile.cultivation >= 0.2 &&
+        currentTile.foodStock >= 0.5
+      ) {
+        amount = Math.min(0.55, cap, currentTile.foodStock);
+        source = 'plot';
+        if (amount > 0.001) {
+          currentTile.foodStock -= amount;
+          agent.inventoryFood += amount;
+        }
+      }
+      if (amount > 0.001) {
+        agent.currentAction = 'trespass';
+        agent.energy = clamp(agent.energy - 0.4, 0, 100);
+        outcome.trespassEvent = {
+          ownerId: ownerIdForTrespass,
+          x: currentTile.x,
+          y: currentTile.y,
+          taken: amount,
+          source,
+          utility: trespassUtility,
+          normRespect: agent.normRespect,
+        };
+      }
     }
   } else {
     agent.currentAction = 'explore';
@@ -792,6 +1104,40 @@ export function stepAgentBiologyAndUtility(
       const mem = findStrongestResourceMemory(agent.memories);
       if (mem) {
         target = { x: mem.x, y: mem.y };
+      }
+    }
+
+    // Mild temporary avoidance bias away from perceived ostracized peers
+    let mayOstracize = false;
+    if (!starving && allAgents.length > 0) {
+      for (const key in agent.trust) {
+        if (agent.trust[key]! <= -0.0714) {
+          mayOstracize = true;
+          break;
+        }
+      }
+    }
+    if (mayOstracize) {
+      let avoidPeer: AgentState | null = null;
+      let avoidDist = Infinity;
+      for (const peer of allAgents) {
+        if (!peer.alive || peer.id === agent.id) continue;
+        const dist = Math.abs(peer.x - agent.x) + Math.abs(peer.y - agent.y);
+        if (dist > 2 || dist >= avoidDist) continue;
+        if (isOstracizedBy(agent, peer.id, allAgents)) {
+          avoidDist = dist;
+          avoidPeer = peer;
+        }
+      }
+      if (avoidPeer) {
+        let dx = Math.sign(agent.x - avoidPeer.x);
+        let dy = Math.sign(agent.y - avoidPeer.y);
+        if (dx === 0 && dy === 0) {
+          dx = prng.nextInt(-1, 2);
+          if (dx === 0) dy = prng.nextInt(-1, 2);
+          if (dx === 0 && dy === 0) dx = 1;
+        }
+        target = { x: agent.x + dx, y: agent.y + dy };
       }
     }
 

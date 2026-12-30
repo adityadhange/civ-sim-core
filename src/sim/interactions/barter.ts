@@ -22,7 +22,11 @@ export interface BarterSwapResult {
   toolId?: string;
 }
 
-export function computeMarginalUtility(
+export interface BarterContext {
+  useLiquidity?: boolean;
+}
+
+function baseMarginalUtility(
   agent: AgentState,
   good: TradeGood,
   season: Season
@@ -54,6 +58,35 @@ export function computeMarginalUtility(
           ))
       );
   }
+}
+
+/**
+ * Subjective marginal utility. When a liquidity context is supplied, bulk goods
+ * gain a bounded indirect-exchange premium learned from local barter friction.
+ * Without context this is exactly the Milestone 3 base utility.
+ */
+export function computeMarginalUtility(
+  agent: AgentState,
+  good: TradeGood,
+  season: Season,
+  liquidityCtx?: BarterContext
+): number {
+  const base = baseMarginalUtility(agent, good, season);
+  if (!liquidityCtx || !liquidityCtx.useLiquidity) return base;
+  if (good === 'tool') return base;
+  const failures = Math.max(0, agent.recentBarterFailures);
+  const frictionFactor = failures / (failures + 3);
+  const liquidityPremium =
+    (agent.goodLiquidity?.[good] ?? 0) * 0.42 * frictionFactor;
+  return base + liquidityPremium;
+}
+
+export function computeBaseMarginalUtility(
+  agent: AgentState,
+  good: TradeGood,
+  season: Season
+): number {
+  return baseMarginalUtility(agent, good, season);
 }
 
 function getBulkStock(agent: AgentState, good: 'food' | 'wood' | 'stone'): number {
@@ -112,22 +145,23 @@ export function tryExecuteBilateralBarter(
   a: AgentState,
   b: AgentState,
   season: Season,
-  minGain = 0.05
+  minGain = 0.05,
+  context?: BarterContext
 ): BarterSwapResult | null {
   const mutualMinTrust = Math.min(a.trust[b.id] ?? 0, b.trust[a.id] ?? 0);
   if (mutualMinTrust < -0.2) return null;
 
   const muA: Record<TradeGood, number> = {
-    food: computeMarginalUtility(a, 'food', season),
-    wood: computeMarginalUtility(a, 'wood', season),
-    stone: computeMarginalUtility(a, 'stone', season),
-    tool: computeMarginalUtility(a, 'tool', season),
+    food: computeMarginalUtility(a, 'food', season, context),
+    wood: computeMarginalUtility(a, 'wood', season, context),
+    stone: computeMarginalUtility(a, 'stone', season, context),
+    tool: computeMarginalUtility(a, 'tool', season, context),
   };
   const muB: Record<TradeGood, number> = {
-    food: computeMarginalUtility(b, 'food', season),
-    wood: computeMarginalUtility(b, 'wood', season),
-    stone: computeMarginalUtility(b, 'stone', season),
-    tool: computeMarginalUtility(b, 'tool', season),
+    food: computeMarginalUtility(b, 'food', season, context),
+    wood: computeMarginalUtility(b, 'wood', season, context),
+    stone: computeMarginalUtility(b, 'stone', season, context),
+    tool: computeMarginalUtility(b, 'tool', season, context),
   };
 
   let best: BarterSwapResult | null = null;

@@ -1,5 +1,9 @@
 import type { AgentState } from '../agents/agent.js';
-import type { HistoricalEvent, TelemetryPoint } from '../contract.js';
+import type {
+  HistoricalEvent,
+  SettlementSnapshot,
+  TelemetryPoint,
+} from '../contract.js';
 import type { WorldState } from '../world/world.js';
 
 export interface AnnualKeyframe {
@@ -20,6 +24,13 @@ export interface AnnualKeyframe {
   toolsBroken: number;
   agricultureEventsCount: number;
   knowledgeLossesCount: number;
+  mediatedDisputesCount: number;
+  retaliationsCount: number;
+  trespassEventsCount: number;
+  mediumTradesCount: number;
+  mediumUsageCounts: { food: number; wood: number; stone: number };
+  settlements: SettlementSnapshot[];
+  nextSettlementSeq: number;
   previousActiveSkills: string[];
   world: WorldState;
   agents: AgentState[];
@@ -49,7 +60,15 @@ export function cloneAgents(agents: AgentState[]): AgentState[] {
     usedSkillsThisSeason: { ...a.usedSkillsThisSeason },
     knownDiscoveries: [...a.knownDiscoveries],
     memories: a.memories.map((m) => ({ ...m })),
+    goodLiquidity: { ...a.goodLiquidity },
+    plotHarvestStreak: a.plotHarvestStreak ? { ...a.plotHarvestStreak } : null,
   }));
+}
+
+export function cloneSettlements(
+  settlements: readonly SettlementSnapshot[]
+): SettlementSnapshot[] {
+  return settlements.map((s) => ({ ...s, memberIds: [...s.memberIds] }));
 }
 
 export class HistoryLedger {
@@ -75,6 +94,8 @@ export class HistoryLedger {
     this.keyframes.set(frame.year, {
       ...frame,
       previousActiveSkills: [...frame.previousActiveSkills],
+      mediumUsageCounts: { ...frame.mediumUsageCounts },
+      settlements: cloneSettlements(frame.settlements),
       world: cloneWorldState(frame.world),
       agents: cloneAgents(frame.agents),
     });

@@ -2,7 +2,12 @@ export const MAX_MEMORY_ENTRIES = 30;
 export const MEMORY_DECAY_FACTOR = 0.985;
 export const MEMORY_MIN_STRENGTH = 0.05;
 
-export type MemoryKind = 'resource_site' | 'social_event' | 'hazard' | 'crop_plot';
+export type MemoryKind =
+  | 'resource_site'
+  | 'social_event'
+  | 'hazard'
+  | 'crop_plot'
+  | 'plot_claim';
 
 export interface MemoryEntry {
   id: string;
@@ -111,6 +116,32 @@ export function findStrongestCropPlotMemory(
     }
   }
   return best;
+}
+
+export function findStrongestPlotClaimMemory(
+  memories: readonly MemoryEntry[]
+): MemoryEntry | null {
+  let best: MemoryEntry | null = null;
+  let bestScore = 0;
+  for (const m of memories) {
+    if (m.kind !== 'plot_claim' || m.valence <= 0) continue;
+    const score = m.valence * m.strength;
+    if (score > bestScore) {
+      bestScore = score;
+      best = m;
+    }
+  }
+  return best;
+}
+
+export function hasPlotClaimAt(
+  memories: readonly MemoryEntry[],
+  x: number,
+  y: number
+): boolean {
+  return memories.some(
+    (m) => m.kind === 'plot_claim' && m.x === x && m.y === y && m.strength >= 0.25
+  );
 }
 
 export function hasRecentHazardAt(

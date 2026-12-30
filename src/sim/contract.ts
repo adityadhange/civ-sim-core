@@ -31,6 +31,11 @@ export interface TileSnapshot {
   plantedSeeds: number;
   cultivation: number;
   soilFertility: number;
+  markerStrength: number;
+  markerAgentId: string | null;
+  cachedFood: number;
+  cachedWood: number;
+  cachedStone: number;
 }
 
 export interface AgentSnapshot {
@@ -61,6 +66,10 @@ export interface AgentSnapshot {
   parentIds: string[];
   reputation: number;
   memoryCount: number;
+  normRespect: number;
+  ostracizedLocally: boolean;
+  recentBarterFailures: number;
+  goodLiquidity: { food: number; wood: number; stone: number };
 }
 
 export interface HistoricalEvent {
@@ -77,7 +86,9 @@ export interface HistoricalEvent {
     | 'migration'
     | 'catalyst'
     | 'craft'
-    | 'agriculture';
+    | 'agriculture'
+    | 'norm'
+    | 'settlement';
   actorIds: string[];
   location: { x: number; y: number };
   summary: string;
@@ -106,6 +117,34 @@ export interface TelemetryPoint {
   toolsCrafted: number;
   toolsBroken: number;
   specializationIndex: number;
+  cachedFoodTotal: number;
+  trespassEventsCount: number;
+  mediatedDisputesCount: number;
+  retaliationsCount: number;
+  ostracizedCount: number;
+  settlementCount: number;
+  largestSettlementSize: number;
+  longestSettlementAgeYears: number;
+  mediumTradesCount: number;
+  dominantExchangeMedium: 'none' | 'food' | 'wood' | 'stone';
+}
+
+export interface SettlementSnapshot {
+  id: string;
+  x: number;
+  y: number;
+  ageYears: number;
+  status: 'emerging' | 'established' | 'declining';
+  memberIds: string[];
+  memberCount: number;
+  peakMemberCount: number;
+  avgCooperation: number;
+  avgNormRespect: number;
+  avgLocalReputation: number;
+  cultivatedTilesNearby: number;
+  cachedFoodTotal: number;
+  dominantFocus: string;
+  dominantExchangeMedium: 'none' | 'food' | 'wood' | 'stone';
 }
 
 export interface WorldSnapshot {
@@ -119,6 +158,7 @@ export interface WorldSnapshot {
   agents: AgentSnapshot[];
   recentEvents: HistoricalEvent[];
   telemetry: TelemetryPoint[];
+  settlements: SettlementSnapshot[];
   availableKeyframeYears: number[];
 }
 
