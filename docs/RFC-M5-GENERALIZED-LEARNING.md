@@ -1178,3 +1178,18 @@ Per the Emergence Audit, keep **reproducibility and conservation invariants** (L
 ---
 
 *End of RFC. This document proposes architecture only. No files under `src/sim/`, `src/tests/`, `dist/`, `package.json`, `package-lock.json`, `tsconfig.json`, `vitest.config.ts`, `vitest.setup.ts`, `.gitignore`, `.nojekyll`, `.github/workflows/publish-engine.yml`, `docs/ARCHITECTURE.md`, `docs/INVARIANTS.md` or `docs/ASSUMPTIONS.md` are changed by this branch.*
+
+---
+
+## Approved Decisions (Locked — 2026-12-31)
+
+The six Open Decisions in Section 11.1 are now locked for M5. Where a locked decision differs from draft wording elsewhere in this RFC, the locked decision governs.
+
+1. **Legacy `knownDiscoveries` (Decision 1).** Keep `knownDiscoveries: string[]` as a read-only derived compatibility projection during v0.5 while `dist/v0.3/` and `dist/v0.4/` remain frozen. Defer removal until v0.6.
+2. **Knowledge Mortality (Decision 2).** Strict instant loss on carrier death. No post-death reverse-engineering from dead agents, corpses, or leftover plots/caches in M5. Leftover physical caches and plots stay ordinary observable/forageable tile resources. *Reconciliation:* this overrides the draft recommendation in Section 6.7 for restricted physical-evidence rediscovery; no `evidenceHint` path is built in M5, and Law 5 stays strict.
+3. **Failure Storage (Decision 3).** A unified `KnowledgeEntry[]` table carries signed outcome statistics (`meanDelta`, `successCount`, `failureCount`, `valence`/outcome classification) inside a dedicated cognitive cap `MAX_KNOWLEDGE_ENTRIES = 24`, separate from `MAX_MEMORY_ENTRIES = 30`. *Reconciliation:* Section 3.2's `OutcomeLedger` is implemented as a compact O(1) Welford running summary (`count`, `meanDelta`, `m2`, `minDelta`, `maxDelta`) with no unbounded outcome history arrays; the bounded `recentSamples` buffer is not carried into M5.0 and may be added later only within the existing sample cap.
+4. **Experimentation Gate (Decision 4).** Hybrid gate: routine experiments use `foodSecure`, plus a bounded low-rate desperation-experiment path during `hunger >= 70` with smaller input stakes so scarcity can still drive adaptation.
+5. **Starting Materials (Decision 5).** Start with the existing raw materials only (`food`, `wood`, `stone`), mapped to normalized `[0, 1]` property vectors so v0.5 stays comparable to v0.4.1. Keep the material registry extensible so new materials can be added later without modifying enums or switch statements.
+6. **100-Year Keyframes (Decision 6).** Retain full annual keyframes through v0.5 using compact deterministic keys and O(1) Welford running statistics (no unbounded outcome history arrays inside agents).
+
+*Reconciliation note on test file naming:* Section 8 (Stage M5.0) names the new unit suite `src/tests/milestone5.foundation.test.ts`. The M5.0 implementation uses `src/tests/m5-foundation.test.ts` as the canonical path for the pure schema and function foundation tests. Section 10's `src/tests/milestone5.test.ts` remains the later full experiment suite.
