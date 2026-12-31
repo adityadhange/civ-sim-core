@@ -107,7 +107,7 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 | `KnowledgeEntry` | knowledge.ts 86–114, cap `MAX_KNOWLEDGE_ENTRIES = 24` (10), Welford `updateOutcomeStats` 229–256, `computeKnowledgeConfidence` 368–384 | Payload of knowledge-transfer offers; confidence feeds negotiation utility (Section 7.4). |
 | `ArtifactState` | `src/sim/world/materials.ts` 55–64; `combineMaterialsToArtifact` 228–403; `registerMaterial` 188–200; `DEFAULT_MATERIAL_REGISTRY` 131–169 | Transferable asset with exact `inputMassBreakdown` conservation; synthetic-material extensibility proof (Section 5.6). |
 | Shadow hooks | `src/sim/engine.ts`: `ensureShadowState` 707–711, `recordShadowKnowledge` 713–736, `applyShadowAfterTick` 738–862, `applyShadowTransmission` 909–977 | M6.1 mirrors this proven dual-write pattern (Section 9, Stage M6.1). |
-| Artifact cap | `MAX_TOOLS_PER_AGENT = 3` (`src/sim/agents/tools.ts` line 3) + shadow alignment `agent.artifacts` `shadow_<toolId>` entries are read-only 1:1 mirrors of `agent.tools`, rebuilt each tick by `applyShadowAfterTick` (`engine.ts` 738–862) (engine.ts 833–861) | Note: there is **no** `MAX_ARTIFACTS_PER_AGENT` constant at `6d8e6cf`; artifacts are capped transitively by tool slots. M6 transfer must respect exactly this invariant (≤ 3 artifacts, IDs `exp_artifact_*` only). |
+| Artifact namespaces | Current `agent.artifacts` `shadow_<toolId>` entries are read-only 1:1 mirrors of `agent.tools`, rebuilt each tick by `applyShadowAfterTick` (`engine.ts` 738–862; alignment 833–861). | Never transfer, wear, salvage, cap-count or ledger-count `shadow_*`. Pending M5.2 only: `exp_artifact_*`, `MAX_ARTIFACTS_PER_AGENT = 3`, and `artifactMassLedger` (`input`, `dudLost`, `salvaged`, `lost`). |
 
 **Determinism hygiene flag:** `applyShadowTransmission` currently sorts teacher knowledge with `a.methodKey.localeCompare(b.methodKey)` (`src/sim/engine.ts` line 921). Replace it with pure ASCII `<`/`>` comparison as a separately verified determinism hygiene fix.
 
@@ -141,7 +141,7 @@ Shared types (proposed):
 ```ts
 type Payload =
   | { kind: 'bulk'; good: 'food' | 'wood' | 'stone'; qty: number }
-  | { kind: 'artifact'; artifactId: string }                    // exact ArtifactState move, no clone
+  | { kind: 'artifact'; artifactId: string }                    // pending M5.2 exp_artifact_* only; never shadow_*
   | { kind: 'knowledge'; methodKey: string }                    // M5 transmitKnowledge handoff
   | { kind: 'cacheAccess'; tileX: number; tileY: number; untilTick: number }
   | { kind: 'labor'; action: ActionPrimitive; domainKey: string; targetX: number; targetY: number; effort: number };
@@ -234,7 +234,7 @@ Under P1–P6, for each tick: `Σ inventories + Σ tile stocks` changes only by 
 
 ### 4.1 Bounded Promise/Agreement Lifecycle
 
-- **`MAX_OPEN_PROMISES_PER_AGENT = 6`** (recommended). Justification: an agent already tracks ≤ 40 trust peers and ≤ 24 knowledge entries; promises are *actionally* binding, so the cap must be far below memory caps. 6 open promises × ~40 agents × ~200 bytes/record ≈ 48 KB peak, negligible against the ~1–2 MB keyframe budget (Section 10.3). At cap, `promise` returns `reject('competing_commitment')`.
+- **`MAX_OPEN_PROMISES_PER_AGENT = 6`** (recommended), counting records where the agent is either promisor or promisee. Reject with `competing_commitment` if either party is at cap; each party's bounded open-promise view remains ≤ 6. The old 1–2 MB estimate is superseded by the combined M5+M6 estimate in Section 10.3.
 - **Cleanup:** on each deadline check pass, records transition deterministically: `kept`/`broken`/`expired_incapacitated`/`cancelled` records are removed from `agent.openPromises` immediately and summarized into bounded per-direction counters (Section 6.2). Dead parties: when an agent dies, all open records where it is promisor close as `expired_incapacitated` (feeding reduced observer updates); records where it is promisee close as `cancelled` with zero trust effect.
 - **Deterministic deadline checking order:** once per tick, before `resolveLocalInteractions`, iterate living agents in existing array order (agents are stored in deterministic insertion order, engine.ts 222, 572), and within each agent iterate `openPromises` sorted by `(deadlineTick asc, id ASCII asc)`.
 - **Rewind serialization:** `nextPromiseSeq` joins the keyframe sequence block (`AnnualKeyframe`, `src/sim/history/history.ts` 11–42, next to `nextAgentSeq`…`nextArtifactSeq` at 15–19); `openPromises` deep-clone via a new branch in `cloneAgents` (history.ts 62–82). See Section 10.4.
