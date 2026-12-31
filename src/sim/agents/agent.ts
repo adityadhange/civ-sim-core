@@ -141,6 +141,46 @@ export function getMaxInventoryFood(agent: Pick<AgentState, 'knownDiscoveries'>)
   );
 }
 
+/** Continuous verified-context bonus from M5 knowledge entries.
+ * Reads agent.knowledge only (independentlyVerified && valence > 0 &&
+ * strength >= KNOWLEDGE_MIN_STRENGTH). Returns [0,1] bonus. */
+export function getVerifiedContextBonus(
+  agent: AgentState,
+  action: ActionPrimitive,
+  biomeClass?: BiomeClass
+): number {
+  const knowledge = agent.knowledge;
+  if (!knowledge) return 0;
+
+  // Filter entries that are independently verified, positive valence, and sufficient strength.
+  const viable = knowledge.filter(
+    (e) =>
+      e.independentlyVerified && e.valence > 0 && e.strength >= KNOWLEDGE_MIN_STRENGTH
+  );
+
+  if (viable.length === 0) return 0;
+
+  // Match by action and optional biomeClass.
+  const matching = viable.filter(
+    (e) =>
+      e.action === action && (!biomeClass || e.context.biomeClass === biomeClass)
+  );
+
+  if (matching.length === 0) {
+    // Still give a small bonus based on the best viable entry's confidence.
+    const best = viable.reduce(
+      (a, b) => (a.confidence > b.confidence ? a : b),
+      viable[0]
+    );
+    return clamp01(best.confidence);
+  }
+
+  // Average confidence of matching entries, clamped to [0,1].
+  const avgConfidence =
+    matching.reduce((sum, e) => sum + e.confidence, 0) / matching.length;
+  return clamp01(avgConfidence);
+}
+
 export function setPeerTrust(
   agent: AgentState,
   peerId: string,
@@ -233,14 +273,25 @@ export function createAgent(
     peerHints: [],
     artifacts: [],
     lastExperimentTick: -50,
+  /** M5.3 teach cooldown (ticks since last successful provenance teach). */
+  lastTeachTick?: number,
+  /** M5.3 observe cooldown (ticks since last observation session). */
+  lastObserveTick?: number,
+  /** M5.3 variant generation cooldown (ticks since last variant candidate). */
+  lastVariantTick?: number,
   };
 }
 
 export function toAgentSnapshot(
   agent: AgentState,
   ticksPerYear: number,
-  ostracizedLocally = false
+  ostracizedLocally = false,
+  options?: { experimentalLearning?: boolean }
 ): AgentSnapshot {
+  const expLearning = options?.experimentalLearning ?? false;
+  const legacyDiscoveries = expLearning
+    ? projectLegacyDiscoveries(agent)
+    : [...agent.knownDiscoveries];
   return {
     id: agent.id,
     x: agent.x,
@@ -270,7 +321,7 @@ export function toAgentSnapshot(
       farming: Number(agent.skills.farming.toFixed(3)),
     },
     primaryFocus: derivePrimaryFocus(agent.skills),
-    knownDiscoveries: [...agent.knownDiscoveries],
+    knownDiscoveries: legacyDiscoveries,
     generation: agent.generation,
     parentIds: [...agent.parentIds],
     reputation: Number(agent.reputation.toFixed(3)),
@@ -636,6 +687,13 @@ export interface AgentTickOutcome {
     salvaged: Record<string, number>;
     lost: Record<string, number>;
   }>;
+  /** M5.3: public coarse observation metadata (actorId, action, inputSignature, observedSuccess). */
+  observationEvent?: {
+    actorId: string;
+    action: ActionPrimitive;
+    inputSignature: import('./knowledge.js').InputSignature;
+    observedSuccess: boolean;
+  };
 }
 
 function reinforcePlotClaim(
@@ -1043,7 +1101,12 @@ export function stepAgentBiologyAndUtility(
     if (idx !== -1) list.splice(idx, 1);
     const salvaged: Record<string, number> = {};
     const lost: Record<string, number> = {};
-    const keys = Object.keys(wearRes.scrap).sort();
+    // Use the deduplicated ASCII-sorted union of Object.keys(wearRes.scrap) and
+    // Object.keys(wearRes.loss) so that a material key present in loss but not scrap
+    // is also accounted for (lost mass that isn't salvaged).
+    const keys = Array.from(new Set([...Object.keys(wearRes.scrap), ...Object.keys(wearRes.loss)])).sort(
+      (a, b) => (a < b ? -1 : a > b ? 1 : 0)
+    );
     for (const mat of keys) {
       const scrapQty = wearRes.scrap[mat] ?? 0;
       const baseLoss = wearRes.loss[mat] ?? 0;

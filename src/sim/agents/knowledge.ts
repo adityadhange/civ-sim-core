@@ -102,7 +102,16 @@ export interface KnowledgeEntry {
   strength: number;
   origin: MethodOrigin;
   sourceAgentId?: string;
-  parentMethodKey?: string;
+  /** Direct reporter who transmitted this claim (distinct from sourceAgentId which
+   * preserves original-inventor/ancestor lineage at transmissionDepth >= 2). */
+  reportedByAgentId?: string;
+  /** One-shot anti-farming latch: set true after the first comparable verification
+   * trial on a transmitted claim; repeated uses never farm or double-penalize trust. */
+  verificationResolved?: boolean;
+  /** Optional refinement depth (default 0 so existing literals stay type-compatible);
+   * incremented by createVariantMethod(), copied unchanged by transmitKnowledge() only
+   * when defined. */
+  refinementDepth?: number;
   transmissionDepth: number;
   independentlyVerified: boolean;
   createdTick: number;
@@ -345,6 +354,9 @@ export function cloneKnowledgeEntry(entry: KnowledgeEntry): KnowledgeEntry {
     failureClass: entry.failureClass,
   };
   if (entry.sourceAgentId !== undefined) clone.sourceAgentId = entry.sourceAgentId;
+  if (entry.reportedByAgentId !== undefined) clone.reportedByAgentId = entry.reportedByAgentId;
+  if (entry.verificationResolved !== undefined) clone.verificationResolved = entry.verificationResolved;
+  if (entry.refinementDepth !== undefined) clone.refinementDepth = entry.refinementDepth;
   if (entry.parentMethodKey !== undefined) {
     clone.parentMethodKey = entry.parentMethodKey;
   }
@@ -526,6 +538,53 @@ export function recordKnowledgeOutcome(
  * Enforces failure cooldown while allowing context-shift re-opening and
  * risk-tolerance to shorten the wait. Decayed-away entries never retry.
  */
+export function mergeTransmittedEntry(
+  entries: readonly KnowledgeEntry[],
+  incoming: KnowledgeEntry,
+  maxEntries = MAX_KNOWLEDGE_ENTRIES
+): { entries: KnowledgeEntry[]; entry: KnowledgeEntry } {
+  const source = entries.map(cloneKnowledgeEntry);
+
+  // If incoming.methodKey already exists: never overwrite an independentlyVerified
+  // entry with an unverified incoming copy; replace only when the existing entry
+  // is not independentlyVerified and the incoming has higher confidence.
+  const existingIndex = source.findIndex(
+    (e) => e.methodKey === incoming.methodKey
+  );
+
+  if (existingIndex >= 0) {
+    const existing = source[existingIndex]!;
+    if (existing.independentlyVerified) {
+      // Protect independentlyVerified entries from being overwritten.
+      return { entries: source, entry: existing };
+    }
+    if (!existing.independentlyVerified && incoming.confidence > existing.confidence) {
+      source[existingIndex] = incoming;
+      return { entries: source, entry: incoming };
+    }
+    // Keep existing entry unchanged.
+    return { entries: source, entry: existing };
+  }
+
+  // MethodKey not present: add if room, else evict weakest entry.
+  if (source.length >= maxEntries) {
+    let weakestIndex = 0;
+    for (let i = 1; i < source.length; i++) {
+      if (isWeakerEntry(source[i]!, source[weakestIndex]!)) weakestIndex = i;
+    }
+    const removed = source.splice(weakestIndex, 1)[0]!;
+    source.push(incoming);
+    return { entries: source, entry: incoming };
+  }
+
+  source.push(incoming);
+  return { entries: source, entry: incoming };
+}
+
+/**
+ * Enforces failure cooldown while allowing context-shift re-opening and
+ * risk-tolerance to shorten the wait. Decayed-away entries never retry.
+ */
 export function shouldRetryMethod(
   entry: KnowledgeEntry,
   currentTick: number,
@@ -654,6 +713,10 @@ export function transmitKnowledge(
   if (sourceAgentId !== undefined) {
     copy.sourceAgentId = sourceAgentId;
   }
+  if (teacherId !== undefined) {
+    copy.reportedByAgentId = teacherId;
+  }
+  copy.verificationResolved = false;
   if (parentMethodKey !== undefined) {
     copy.parentMethodKey = parentMethodKey;
   }
@@ -693,6 +756,7 @@ export function verifyTransmittedKnowledge(
     clone.retryAfterTick = 0;
     clone.valence = computeKnowledgeValence(clone);
     clone.confidence = clamp01(clone.confidence + 0.05);
+    clone.verificationResolved = true;
     return {
       entry: clone,
       verified: true,
@@ -714,6 +778,7 @@ export function verifyTransmittedKnowledge(
   }
   clone.confidence = clamp01(clone.confidence * 0.6);
   clone.valence = computeKnowledgeValence(clone);
+  clone.verificationResolved = true;
   return {
     entry: clone,
     verified: false,
@@ -789,8 +854,10 @@ export function createVariantMethod(
   } else if (parentEntry.parentMethodKey !== undefined) {
     variant.parentMethodKey = parentEntry.parentMethodKey;
   }
-  if (parentEntry.sourceAgentId !== undefined) {
-    variant.sourceAgentId = parentEntry.sourceAgentId;
+  // Do NOT copy reportedByAgentId onto variants (local modifications must not
+  // penalize the parent's teacher).
+  if (parentEntry.refinementDepth !== undefined) {
+    variant.refinementDepth = parentEntry.refinementDepth + 1;
   }
   return variant;
 }

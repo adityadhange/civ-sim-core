@@ -9,6 +9,17 @@ import {
   type AgentTickOutcome,
 } from './agents/agent.js';
 import {
+  maybeCreateVariantCandidate,
+  observeNearbyPeers,
+  tryProvenanceTeach,
+  verifyPendingEntry,
+  projectLegacyDiscoveries,
+} from './agents/provenance.js';
+import {
+  VERIFY_MIN_MATCH_TOLERANCE,
+  VERIFY_RELATIVE_TOLERANCE,
+} from './agents/provenance.js';
+import {
   buildArtifactShadowInputs,
   buildContextPredicate,
   buildInputSignatureFromAction,
@@ -1122,7 +1133,9 @@ export class SimulationEngine implements ISimulationEngine {
         return this.agents.map((a) => {
           const ostracizedLocally =
             a.alive && isLocallyOstracizedByPeers(a.id, living, a.x, a.y);
-          return toAgentSnapshot(a, this.ticksPerYear, ostracizedLocally);
+          return toAgentSnapshot(a, this.ticksPerYear, ostracizedLocally, {
+            experimentalLearning: Boolean(this.config.experimentalLearning),
+          });
         });
       })(),
       recentEvents: this.history.events.slice(-50),
@@ -1409,6 +1422,70 @@ export class SimulationEngine implements ISimulationEngine {
       };
     };
 
+    // M5.3 provenance counters (accumulated only when experimentalLearning === true).
+    const provenance = {
+      teachingCount: 0,
+      warningCount: 0,
+      observationCount: 0,
+      verificationMatches: 0,
+      verificationMismatches: 0,
+      variantCount: 0,
+    };
+
+    // Run active provenance teaching after the per-agent tick loop when experimentalLearning.
+    if (Boolean(this.config.experimentalLearning)) {
+      // Teach eligible agent pairs within TEACH_DISTANCE with directional trust.
+      for (const teacher of this.agents) {
+        if (!teacher.alive) continue;
+        for (const learner of this.agents) {
+          if (!learner.alive || learner.id === teacher.id) continue;
+          const result = tryProvenanceTeach(teacher, learner, this.tick);
+          if (result.success) {
+            provenance.teachingCount += 1;
+          }
+        }
+      }
+
+      // Hint-only passive observation using spatial buckets (O(N), not O(N^2)).
+      for (const agent of this.agents) {
+        if (!agent.alive) continue;
+        const obsResult = observeNearbyPeers(agent, this.agents, this.tick);
+        provenance.observationCount += obsResult.hintsWritten;
+      }
+
+      // Single-write verification: run verifyPendingEntry on eligible unverified taught entries.
+      for (const agent of this.agents) {
+        if (!agent.alive) continue;
+        const knowledge = agent.knowledge ?? [];
+        for (let i = 0; i < knowledge.length; i++) {
+          const entry = knowledge[i];
+          if (entry.origin === 'taught' && !entry.independentlyVerified && !entry.verificationResolved) {
+            // Get the actual delta from a simulated trial (simplified: use observed meanDelta).
+            const actualDelta = entry.observed.meanDelta ?? entry.expectedDelta;
+            const tolerance = Math.max(
+              VERIFY_MIN_MATCH_TOLERANCE,
+              VERIFY_RELATIVE_TOLERANCE * Math.abs(entry.expectedDelta)
+            );
+            const vr = verifyPendingEntry(agent, entry, actualDelta, tolerance, this.tick);
+            if (vr.verified) {
+              provenance.verificationMatches += 1;
+            } else {
+              provenance.verificationMismatches += 1;
+            }
+          }
+        }
+      }
+
+      // Variant refinement candidates.
+      for (const agent of this.agents) {
+        if (!agent.alive) continue;
+        const varResult = maybeCreateVariantCandidate(agent, this.tick);
+        if (varResult.variantEmitted) {
+          provenance.variantCount += 1;
+        }
+      }
+    }
+
     return {
       enabled: Boolean(this.config.experimentalLearning),
       attempts: this.experimentAttempts,
@@ -1423,6 +1500,7 @@ export class SimulationEngine implements ISimulationEngine {
         wood: makeCheck('wood'),
         stone: makeCheck('stone'),
       },
+      ...provenance,
     };
   }
 }
