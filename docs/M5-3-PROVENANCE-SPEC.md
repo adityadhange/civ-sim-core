@@ -71,14 +71,12 @@ Verified in `src/sim/agents/knowledge.ts`:
 - `createVariantMethod` (line 729) creates an unverified child with `parentMethodKey`.
 - Peer hint helpers and cap are around lines 803–887.
 
-**Provenance gap:** In a depth-2 chain A → B → C, B's transmitted copy retains A as `sourceAgentId`. C therefore needs a distinct `reportedByAgentId = B` to attribute a direct-teacher claim, warning and debunk to B without erasing A as original inventor. Add optional `reportedByAgentId?: string` and `verificationResolved?: boolean` (one-shot anti-farming latch) and `refinementDepth: number` (default 0) to the entry model; clone all three. A taught copy sets `reportedByAgentId = teacher.id`; original `sourceAgentId` remains unchanged.
+**Provenance gap:** In a depth-2 chain A → B → C, B's transmitted copy retains A as `sourceAgentId`. C therefore needs a distinct `reportedByAgentId = B` to attribute a direct-teacher claim, warning and debunk to B without erasing A as original inventor. Add optional `reportedByAgentId?: string` and `verificationResolved?: boolean` (one-shot anti-farming latch) and optional `refinementDepth?: number` to the entry model. Treat an absent value as `0` in all lineage logic; `cloneKnowledgeEntry()` copies `refinementDepth` only when it is defined. A taught copy sets `reportedByAgentId = teacher.id`; original `sourceAgentId` remains unchanged. A taught copy sets `reportedByAgentId = teacher.id`; original `sourceAgentId` remains unchanged.
 
 ### M5.1 gaps confirmed on main
 
-- **Verified-entry overwrite risk:** `engine.ts:900–960` `applyShadowTransmission` replaces an existing entry whenever the incoming copy has higher confidence. The copy is always unverified, so this can overwrite an independently verified entry. Merge must explicitly protect `independentlyVerified === true`; confidence alone is not permission to downgrade it.
-- **Missing living guard:** the same method resolves learner/teacher by ID but does not check `learner.alive === true` and `teacher.alive === true` before transmission. Add both guards to all active teaching/warning paths.
-- **Non-ASCII comparator:** `engine.ts:921` sorts method keys with `localeCompare`. Replace with explicit code-unit ASCII ordering (`a.methodKey < b.methodKey ? -1 : a.methodKey > b.methodKey ? 1 : 0`) to preserve deterministic ordering independent of locale.
-- Existing `recordKnowledgeOutcome` updates an existing entry without clearing a true verification flag unless a caller explicitly passes true; the overwrite hazard is the shadow merge replacement, not that specific update path.
+- **M5.1 shadow-transmission hazards already fixed on current main:** the historical `applyShadowTransmission` overwrite/alive/`localeCompare` hazards were patched on main in commit `10025f6` (merged via `cf7c14c`). M5.3 must preserve those guards: living learner and teacher checks, protection of `independentlyVerified === true` entries from unverified copies, and deterministic ASCII ordering. Do not re-implement these fixes from scratch or weaken them.
+- **`recordKnowledgeOutcome` verification semantics:** for an existing entry, it executes `if (params.independentlyVerified === true) entry.independentlyVerified = true;`. Passing `false` or omitting the parameter never clears an existing `true` flag. Keep this monotonic behaviour; the separate shadow merge guard must also remain intact.
 
 ## 3. Active Provenance Teaching Protocol
 
@@ -89,10 +87,10 @@ A teaching attempt is eligible only when all are true:
 2. Manhattan distance is <= 2 (not the wider perception radius).
 3. The pair is not ostracized under the existing local ostracism logic.
 4. Effective directional trust is >= 0.30. Use the learner's trust in teacher for the claim's credibility; do not allow a high reverse score alone to make the learner trust a hostile teacher. If backward compatibility requires a symmetric preliminary gate, the final trust weight remains learner → teacher.
-5. The relevant method/hint is not in its teaching cooldown; do not repeatedly transmit the same key to the same learner on consecutive ticks.
-6. Optional `peerHints` lookup can prioritize a known peer/method/domain, but a hint is not possession and cannot bypass distance, living, ostracism or trust checks.
+5. The relevant method/domain is not in its teaching cooldown; do not repeatedly transmit the same key to the same learner on consecutive ticks. Store cooldown timestamps on `AgentState` (`lastTeachTick?: number`, `lastObserveTick?: number`) or in a bounded per-agent tick map that is deep-cloned by `cloneAgents()`; never put cooldown timestamps in `peerHints` / `MetaKnowledgeEntry`.
+6. Optional `peerHints` lookup can prioritize a known peer/domain, but a hint is not possession and cannot bypass distance, living, ostracism or trust checks.
 
-A deterministic cooldown key is the ordered pair (teacher ID, learner ID, methodKey); store bounded state on the learner's peer hints or a compact per-agent tick map, not a global mutable registry. Prefer the existing bounded hint array if it can express the required timestamp without unbounded growth.
+A deterministic teaching cooldown key is the ordered pair (teacher ID, learner ID, methodKey). Keep its timestamp in the learner's AgentState-level cooldown storage, not in the capped peer-hint records or a global mutable registry.
 
 ### Selection and transmission
 
@@ -105,9 +103,10 @@ A deterministic cooldown key is the ordered pair (teacher ID, learner ID, method
 
 ### Peer hints
 
-- Keep `peerHints` bounded by `MAX_PEER_HINTS = 12`.
-- Refresh/dedupe by `peerId + methodKey`; update confidence and `lastSeenTick` deterministically.
-- Hints say only “peer may know method/domain”; they never contain the method's private `blendBias`, `shaping`, `compaction`, exact input recipe, outcome samples or confidence internals.
+- Keep `peerHints` bounded by `MAX_PEER_HINTS = 12` and use the exact `MetaKnowledgeEntry` shape on main: `{ peerId, domainKey, perceivedReliability, observedTick, strength }`.
+- Refresh/dedupe by `peerId + domainKey`, where `domainKey` is derived from `deriveDomainKey(entry.action, entry.inputSignature)`; update `perceivedReliability`, `observedTick` and `strength` deterministically via `recordMetaKnowledge()`.
+- Hints say only “peer may know domain”; they never contain a method key, method possession, private `blendBias`, `shaping`, `compaction`, exact input recipe, outcome samples or confidence internals.
+- `MetaKnowledgeEntry` contains no teaching or observation cooldown timestamp. Keep cooldowns on `AgentState` (or its bounded, deep-cloned tick map) so `MAX_PEER_HINTS = 12` remains a clean domain-pointer cap.
 - A hint can influence which peer is approached or which domain is explored, but cannot create a `KnowledgeEntry`.
 
 ### Preserve the public interaction signature
@@ -142,8 +141,8 @@ Observation is weaker than teaching and must not leak hidden internal method sta
 - Radius: strictly within `PERCEPTION_RADIUS = 4` (verified `agent.ts:49`). A coast extension to 5 is permitted only when the observer has a **verified** traverse/perception entry that grants it. Use the existing deterministic spatial buckets; do not scan all N agents per observer/tick.
 - Only living peers and observable public actions/outcomes qualify. Observation cannot read the target's private `knowledge` array, hidden `blendBias`, `shaping`, `compaction`, exact method signature, private confidence, or full outcome ledger.
 - Record a coarse outcome category/domain and a `peerHints` item only. No copied `KnowledgeEntry` and no direct method possession.
-- Any observation-created record must use `origin: 'observed_peer'` and `independentlyVerified: false`; the recommended v0.5 implementation stores only the hint and waits for the observer's own paid experiment before creating a full entry.
-- Per-observer per-tick cap: at most 2 distinct peers; same peer/domain cooldown: 30 ticks. These are proposed M5.3 defaults, not existing main constants.
+- **v0.5 is locked to hint-only passive observation:** call `recordMetaKnowledge()` to update `peerHints` only; passive observation creates zero `KnowledgeEntry` records. `origin: 'observed_peer'` remains a valid `knowledge.ts` origin for a future opt-in extension, but is not used by the v0.5 observation path.
+- Per-observer per-tick cap: at most 2 distinct peers; same peer/domain cooldown: 30 ticks. Store the cooldown outside `MetaKnowledgeEntry` on `AgentState` (or a bounded per-agent tick map deep-cloned by `cloneAgents()`). These are proposed M5.3 defaults, not existing main constants.
 - Deterministic spatial-bucket iteration must use stable agent-array order or ASCII ID order. Deduplicate peer/domain hints before applying `MAX_PEER_HINTS = 12`.
 
 ## 5. Single-Write Verification & Trust-Delta Debunking
@@ -191,7 +190,7 @@ Variant generation is a bounded experiment, not a tech tree.
 - A variant must change at least one quantized signature dimension; if derived `methodKey` equals the parent key, reject it.
 - No self-parenting: `parentMethodKey` must not equal the child's `methodKey`; prevent cycles by requiring the parent key to be an existing ancestor or the immediate source entry, never a descendant.
 - A child starts `origin: 'modified_variant'`, `independentlyVerified: false`, empty Welford stats and no success count. It inherits neither the parent's verified state nor its confidence as proof.
-- Keep `transmissionDepth` for social hops and add `refinementDepth` for transformation lineage. A locally refined child increments refinementDepth by one; transmission does not increment refinementDepth.
+- Keep `transmissionDepth` for social hops and optional `refinementDepth?: number` for transformation lineage. A locally refined child sets `variant.refinementDepth = (parentEntry.refinementDepth ?? 0) + 1`. `transmitKnowledge()` copies `refinementDepth` only when it is defined and never increments it.
 - Cooldown both the parent and candidate family to prevent same-tick variant storms. One variant attempt per agent per 120 ticks is the proposed default.
 
 ### Bounded perturbations
@@ -284,7 +283,7 @@ The six baseline suites exist and were inspected. This is a compatibility obliga
 
 1. **Depth-2 provenance:** A teaches B, B teaches C; C's copy has `sourceAgentId=A`, `reportedByAgentId=B`, `transmissionDepth=2`. A mismatch by C penalizes B only.
 2. **Verified-entry protection:** higher-confidence incoming unverified copy cannot replace learner's `independentlyVerified: true` entry, including at capacity.
-3. **Observation limits:** peers beyond radius 4 are invisible; coast radius 5 requires verified traverse knowledge; max 2 distinct observations per tick; only coarse hint is stored; no hidden parameters copied.
+3. **Observation limits:** peers beyond radius 4 are invisible; coast radius 5 is permitted only with a verified traverse entry; max 2 distinct peers observed per tick; assert `recordMetaKnowledge()` writes only a coarse `{ peerId, domainKey, perceivedReliability, observedTick, strength }` hint, with no `KnowledgeEntry` created and no hidden parameters copied.
 4. **Single-write verification:** one test updates Welford count, attemptCount and success/failure count exactly once; `recordKnowledgeOutcome` is not called for the same verification.
 5. **Context mismatch and norms non-collision:** different season/biome context softens the mismatch and produces no teacher penalty; debunk memory remains above -0.55 and does not trigger grievance/dispute handling.
 6. **Negative warning skepticism:** warning acceptance is trust-weighted; low-trust/hostile peer warning is discounted or ignored; high-trust warning remains unverified until learner tests it.
@@ -341,7 +340,7 @@ These are M5.3 starting defaults for owner review, not constants already present
 6. **`src/sim/emergence/emergence.ts`.** Derive active knowledge/legacy projection from living verified entries; hints do not count as possession.
 7. **`src/sim/engine.ts`.** Integrate verification and reporter trust deltas; remove shadow-transmission bypass; replace localeCompare; add event prefixes, bounded counters and telemetry; preserve M5.2 artifact accounting.
 8. **`src/sim/history/history.ts`.** Deep-clone all new fields and include/restore any new counters in annual keyframes.
-9. **`src/sim/contract.ts`.** Keep `knownDiscoveries` shape for v0.5; add only required telemetry/event fields with backwards-compatible optionality.
+9. **`src/sim/contract.ts` — untouched during M5.3.** M5.3 exposes read-only `SimulationEngine.getProvenanceMetrics()` and stable `m5_*:` `HistoricalEvent.cause` prefixes without editing `contract.ts`. Batch additive v0.5 contract fields and the Option A vs Option B `HistoricalEvent.type` choice into M5.4.
 10. **New `src/tests/m5-provenance.test.ts`.** Implement the nine focused tests above, plus static hygiene and compatibility checks. Do not modify the six existing suites unless a narrowly scoped assertion must be adapted with explicit owner approval.
 11. **Verification and handoff.** Run full `npm run verify`, 10-seed conservation/determinism, paired 100-year timing, rewind byte-identity and legacy dual-mode tests. Commit/push implementation branch only; do not merge M5.3 without review.
 
@@ -351,4 +350,4 @@ M5.3 should deliver stable, auditable mechanics and telemetry, not tuned balance
 
 ### Owner sign-off before coding
 
-The following are deliberate design choices needing confirmation before implementation: (1) directional learner→teacher trust replaces the legacy symmetric max-trust gate for provenance claims; (2) passive observation stores only peer hints, not a partial KnowledgeEntry; (3) context-incomparable verification records a local result but never penalizes the reporter; (4) winter food-cap replacement waits for a concrete M5.2 artifact signal if insulation alone cannot justify it; and (5) the proposed cooldown/observation/variant defaults in Section 10. No M5.3 code should begin until M5.2 is merged and these policy choices are accepted.
+The following design choices govern implementation: (1) directional learner→teacher trust replaces the legacy symmetric max-trust gate for provenance claims; (2) **LOCKED: passive observation is hint-only in v0.5** — `recordMetaKnowledge()` updates `peerHints` only and creates no `KnowledgeEntry`; (3) context-incomparable verification records a local result but never penalizes the reporter; (4) winter food-cap replacement waits for a concrete M5.2 artifact signal if insulation alone cannot justify it; and (5) the proposed cooldown/observation/variant defaults in Section 10. M5.3 implementation remains gated on the merged M5.2 baseline and owner acceptance of the remaining choices.
