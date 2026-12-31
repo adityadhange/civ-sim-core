@@ -366,36 +366,42 @@ export class SimulationEngine implements ISimulationEngine {
         this.trespassEventsCount += 1;
         const ev = outcome.trespassEvent;
         const owner = this.agents.find((a) => a.id === ev.ownerId);
-        if (
+        const ownerPresent = Boolean(
           owner &&
-          owner.alive &&
-          Math.abs(owner.x - ev.x) + Math.abs(owner.y - ev.y) <=
+            owner.alive &&
+            Math.abs(owner.x - ev.x) + Math.abs(owner.y - ev.y) <=
+              PERCEPTION_RADIUS
+        );
+        const witnesses: AgentState[] = [];
+        for (const w of this.agents) {
+          if (!w.alive || w.id === agent.id || w.id === ev.ownerId) continue;
+          if (
+            Math.abs(w.x - ev.x) + Math.abs(w.y - ev.y) <=
             PERCEPTION_RADIUS
-        ) {
+          ) {
+            witnesses.push(w);
+          }
+        }
+        if (ownerPresent || witnesses.length > 0) {
           const aliveSet = new Set(
             this.agents.filter((a) => a.alive).map((a) => a.id)
           );
-          adjustPeerTrust(owner, agent.id, -0.45, aliveSet);
-          recordMemory(
-            owner.memories,
-            {
-              kind: 'social_event',
-              tick: this.tick,
-              x: ev.x,
-              y: ev.y,
-              subjectId: agent.id,
-              valence: -0.85,
-            },
-            this.nextMemoryId
-          );
-          for (const w of this.agents) {
-            if (!w.alive || w.id === agent.id || w.id === owner.id) continue;
-            if (
-              Math.abs(w.x - ev.x) + Math.abs(w.y - ev.y) >
-              PERCEPTION_RADIUS
-            ) {
-              continue;
-            }
+          if (ownerPresent && owner) {
+            adjustPeerTrust(owner, agent.id, -0.45, aliveSet);
+            recordMemory(
+              owner.memories,
+              {
+                kind: 'social_event',
+                tick: this.tick,
+                x: ev.x,
+                y: ev.y,
+                subjectId: agent.id,
+                valence: -0.85,
+              },
+              this.nextMemoryId
+            );
+          }
+          for (const w of witnesses) {
             adjustPeerTrust(
               w,
               agent.id,
@@ -423,7 +429,7 @@ export class SimulationEngine implements ISimulationEngine {
             actorIds: [agent.id, ev.ownerId],
             location: { x: ev.x, y: ev.y },
             summary: `${agent.id} trespassed on ${ev.ownerId}'s plot at (${ev.x}, ${ev.y}) and took ${ev.taken.toFixed(2)} food`,
-            cause: `property_trespass: marker=${ev.source}, utility=${ev.utility.toFixed(2)}, normRespect=${ev.normRespect.toFixed(2)}`,
+            cause: `property_trespass: marker=${ev.source}, utility=${ev.utility.toFixed(2)}, normRespect=${ev.normRespect.toFixed(2)}, ownerPresent=${ownerPresent}, witnessCount=${witnesses.length}`,
           });
         }
       }

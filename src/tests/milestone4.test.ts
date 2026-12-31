@@ -2,12 +2,19 @@ import { describe, expect, it } from 'vitest';
 import {
   createAgent,
   stepAgentBiologyAndUtility,
+  updateAgentMemoryFromPerception,
   type AgentState,
 } from '../sim/agents/agent.js';
-import { recordMemory } from '../sim/agents/memory.js';
+import {
+  MAX_MEMORY_ENTRIES,
+  recordMemory,
+} from '../sim/agents/memory.js';
 import { derivePrimaryFocus } from '../sim/agents/skills.js';
 import { SimulationEngine } from '../sim/index.js';
-import { trackSettlementClusters } from '../sim/emergence/emergence.js';
+import {
+  deriveSettlementClusters,
+  trackSettlementClusters,
+} from '../sim/emergence/emergence.js';
 import { tryExecuteBilateralBarter } from '../sim/interactions/barter.js';
 import { resolveLocalInteractions } from '../sim/interactions/interactions.js';
 import { isOstracizedBy } from '../sim/interactions/norms.js';
@@ -761,4 +768,223 @@ describe('Milestone 4 Verification Suite', () => {
       expect(totals.tools.delta).toBe(0);
     }
   }, 120000);
+
+  it('8. Perception Memory Eviction at Capacity (resource_site & crop_plot)', () => {
+    const prng = createPRNG(31415);
+    const world = createWorld(12, 12, 31415, prng);
+    const agent = createAgent('evict_agent', 5, 5, prng);
+    const tile = world.tiles[5 * 12 + 5]!;
+    tile.biome = 'grassland';
+    tile.baseMaxFoodStock = 18;
+    tile.maxFoodStock = 18;
+    tile.soilFertility = biomeBaseFertility('grassland');
+
+    const fillWithWeakest = () => {
+      agent.memories = [];
+      for (let i = 0; i < MAX_MEMORY_ENTRIES; i++) {
+        agent.memories.push({
+          id: `weak_${i}`,
+          kind: i === 7 ? 'social_event' : 'hazard',
+          tick: 0,
+          x: -10 - i,
+          y: -10 - i,
+          subjectId: i === 7 ? 'peer_x' : undefined,
+          valence: 0.4,
+          strength: i === 7 ? 0.2 : 0.5,
+        });
+      }
+    };
+
+    // resource_site insertion at capacity evicts the weakest prior entry
+    fillWithWeakest();
+    tile.foodStock = 5;
+    tile.plantedSeeds = 0;
+    tile.cultivation = 0;
+    updateAgentMemoryFromPerception(agent, [tile], 1, () => 'fresh_site');
+    expect(agent.memories.length).toBe(MAX_MEMORY_ENTRIES);
+    expect(agent.memories.some((m) => m.id === 'fresh_site')).toBe(true);
+    expect(agent.memories.some((m) => m.id === 'weak_7')).toBe(false);
+    expect(
+      agent.memories.some(
+        (m) => m.kind === 'resource_site' && m.x === tile.x && m.y === tile.y
+      )
+    ).toBe(true);
+
+    // Repeated observation of the same tile refreshes instead of growing list
+    updateAgentMemoryFromPerception(agent, [tile], 2, () => 'fresh_site_dup');
+    expect(agent.memories.length).toBe(MAX_MEMORY_ENTRIES);
+    expect(
+      agent.memories.filter(
+        (m) => m.kind === 'resource_site' && m.x === tile.x && m.y === tile.y
+      ).length
+    ).toBe(1);
+
+    // crop_plot insertion at capacity also evicts the weakest prior entry
+    fillWithWeakest();
+    tile.foodStock = 0;
+    tile.plantedSeeds = 0.5;
+    updateAgentMemoryFromPerception(agent, [tile], 3, () => 'fresh_crop');
+    expect(agent.memories.length).toBe(MAX_MEMORY_ENTRIES);
+    expect(agent.memories.some((m) => m.id === 'fresh_crop')).toBe(true);
+    expect(agent.memories.some((m) => m.id === 'weak_7')).toBe(false);
+    expect(
+      agent.memories.some(
+        (m) => m.kind === 'crop_plot' && m.x === tile.x && m.y === tile.y
+      )
+    ).toBe(true);
+  });
+
+  it('9. Trespass Score Gate Prevents Idle Aborted Trespass', () => {
+    const prng = createPRNG(27182);
+    const world = createWorld(12, 12, 27182, prng);
+    const tile = world.tiles[5 * 12 + 5]!;
+    tile.biome = 'grassland';
+    tile.baseMaxFoodStock = 18;
+    tile.maxFoodStock = 18;
+    tile.soilFertility = biomeBaseFertility('grassland');
+    tile.cultivation = 0.6;
+    tile.foodStock = 2.0;
+    tile.cachedFood = 0;
+    tile.markerStrength = 0.8;
+    tile.markerAgentId = 'owner';
+
+    for (let trial = 0; trial < 5; trial++) {
+      const agent = createAgent(`gate_${trial}`, tile.x, tile.y, prng);
+      agent.hunger = 70;
+      agent.inventoryFood = 0;
+      agent.normRespect = 0.95;
+      agent.traits.aggression = 0.1;
+      agent.traits.riskTolerance = 0.1;
+      agent.traits.curiosity = 0.1;
+      agent.energy = 95;
+      agent.health = 95;
+      const out = stepAgentBiologyAndUtility(
+        agent,
+        world,
+        'summer',
+        trial + 1,
+        TICKS_PER_YEAR,
+        prng,
+        () => `m_gate_${trial}`
+      );
+      expect(out.trespassEvent).toBeUndefined();
+      expect(agent.currentAction).not.toBe('trespass');
+      expect(agent.currentAction).not.toBe('idle');
+    }
+  });
+
+  it('10. Trespass Witness Reactions and Logging With Absent/Dead Owner', () => {
+    const cases: Array<{ label: string; ownerAlive: boolean; ownerFar: boolean }> = [
+      { label: 'dead_owner', ownerAlive: false, ownerFar: false },
+      { label: 'absent_owner', ownerAlive: true, ownerFar: true },
+    ];
+
+    for (const c of cases) {
+      const engine = new SimulationEngine({ seed: 42 });
+      const iw = engine.getInternalWorld();
+      const agents = engine.getInternalAgents();
+      for (const a of agents) a.alive = false;
+      const eTile = iw.tiles.find((t) => isFertileBiome(t.biome))!;
+      eTile.biome = 'grassland';
+      eTile.baseMaxFoodStock = Math.max(eTile.baseMaxFoodStock, 18);
+      eTile.maxFoodStock = 18;
+      eTile.soilFertility = biomeBaseFertility('grassland');
+      eTile.cultivation = 0.6;
+
+      const owner = createAgent(`owner_${c.label}`, eTile.x, eTile.y, createPRNG(101));
+      owner.alive = c.ownerAlive;
+      owner.energy = 5;
+      owner.hunger = 5;
+      owner.inventoryFood = 5;
+      const farTile = iw.tiles.find(
+        (t) =>
+          Math.abs(t.x - eTile.x) + Math.abs(t.y - eTile.y) >= 6
+      )!;
+      if (c.ownerFar) {
+        owner.x = farTile.x;
+        owner.y = farTile.y;
+      }
+
+      const wx = eTile.x + 1 < iw.width ? eTile.x + 1 : eTile.x - 1;
+      const witness = createAgent(`witness_${c.label}`, wx, eTile.y, createPRNG(102));
+      witness.energy = 5;
+      witness.hunger = 5;
+      witness.inventoryFood = 5;
+      const trespasser = createAgent(
+        `trespasser_${c.label}`,
+        eTile.x,
+        eTile.y,
+        createPRNG(103)
+      );
+      trespasser.traits.aggression = 1;
+      trespasser.traits.riskTolerance = 1;
+      trespasser.normRespect = 0.01;
+      agents.push(owner, witness, trespasser);
+      iw.ledger.initialFood += 10;
+
+      let sawTrespass = false;
+      for (let i = 0; i < 100 && !sawTrespass; i++) {
+        owner.alive = c.ownerAlive;
+        owner.energy = 5;
+        owner.hunger = 5;
+        if (c.ownerFar) {
+          owner.x = farTile.x;
+          owner.y = farTile.y;
+        }
+        witness.x = wx;
+        witness.y = eTile.y;
+        witness.energy = 5;
+        witness.hunger = 5;
+        witness.trust[trespasser.id] = 0.1;
+        trespasser.x = eTile.x;
+        trespasser.y = eTile.y;
+        trespasser.hunger = 95;
+        trespasser.energy = 90;
+        eTile.cultivation = 0.6;
+        eTile.cachedFood = 3.0;
+        eTile.foodStock = 6;
+        eTile.markerStrength = 0.8;
+        eTile.markerAgentId = owner.id;
+        engine.step(1);
+        const trespassEvents = engine
+          .getEvents()
+          .filter((e) => e.cause.startsWith('property_trespass:'));
+        if (trespassEvents.length > 0) {
+          sawTrespass = true;
+          const ev = trespassEvents[0]!;
+          expect(ev.type).toBe('norm');
+          expect(ev.actorIds).toContain(trespasser.id);
+          expect(ev.actorIds).toContain(owner.id);
+          expect(ev.cause).toContain('ownerPresent=false');
+          expect(ev.cause).toContain('witnessCount=');
+          expect(witness.trust[trespasser.id]).toBeLessThan(0.1);
+          expect(
+            witness.memories.some(
+              (m) =>
+                m.kind === 'social_event' &&
+                m.subjectId === trespasser.id &&
+                m.valence < 0
+            )
+          ).toBe(true);
+        }
+      }
+      expect(sawTrespass).toBe(true);
+    }
+  }, 30000);
+
+  it('11. Transitive deriveSettlementClusters Connected Components', () => {
+    const prng = createPRNG(424242);
+    const a = createAgent('chain_a', 0, 0, prng);
+    const b = createAgent('chain_b', 3, 0, prng);
+    const c = createAgent('chain_c', 6, 0, prng);
+    const clusters = deriveSettlementClusters([a, b, c]);
+    expect(clusters.length).toBe(1);
+    expect(clusters[0]!.memberIds).toHaveLength(3);
+    expect(new Set(clusters[0]!.memberIds)).toEqual(
+      new Set(['chain_a', 'chain_b', 'chain_c'])
+    );
+    expect(Number.isFinite(clusters[0]!.avgCooperation)).toBe(true);
+    expect(clusters[0]!.x).toBe(3);
+    expect(clusters[0]!.y).toBe(0);
+  });
 });

@@ -854,6 +854,28 @@ function tileMemKey(x, y, kindCode) {
   if (key < 0 || key >= TILE_INDEX_SIZE) return -1;
   return key;
 }
+function evictLowestStrengthMemory(agent, gen) {
+  let lowestIdx = 0;
+  for (let i = 1; i < agent.memories.length; i++) {
+    if (agent.memories[i].strength < agent.memories[lowestIdx].strength) {
+      lowestIdx = i;
+    }
+  }
+  const evicted = agent.memories[lowestIdx];
+  if (evicted.subjectId === void 0) {
+    let evictedKey = -1;
+    if (evicted.kind === "resource_site") {
+      evictedKey = tileMemKey(evicted.x, evicted.y, 0);
+    } else if (evicted.kind === "crop_plot") {
+      evictedKey = tileMemKey(evicted.x, evicted.y, 1);
+    }
+    if (evictedKey >= 0 && tileIndexEntries[evictedKey] === evicted && tileIndexStamps[evictedKey] === gen) {
+      tileIndexStamps[evictedKey] = 0;
+      tileIndexEntries[evictedKey] = void 0;
+    }
+  }
+  agent.memories.splice(lowestIdx, 1);
+}
 function updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId) {
   if (tick % 5 === 0) {
     agent.memories = decayMemories(agent.memories);
@@ -888,12 +910,28 @@ function updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId
     if (tile.foodStock >= 2.5) {
       const valence = clamp(tile.foodStock / Math.max(1, tile.maxFoodStock), 0.1, 1);
       const key = tileMemKey(tile.x, tile.y, 0);
-      if (key >= 0 && tileIndexStamps[key] === gen) {
-        const existing = tileIndexEntries[key];
+      const existing = key >= 0 && tileIndexStamps[key] === gen ? tileIndexEntries[key] : void 0;
+      if (existing && existing.kind === "resource_site" && existing.x === tile.x && existing.y === tile.y) {
         existing.tick = tick;
         existing.valence = valence;
         existing.strength = 1;
-      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+      } else if (key < 0) {
+        recordMemory(
+          agent.memories,
+          {
+            kind: "resource_site",
+            tick,
+            x: tile.x,
+            y: tile.y,
+            valence,
+            strength: 1
+          },
+          nextMemoryId
+        );
+      } else {
+        if (agent.memories.length >= MAX_MEMORY_ENTRIES) {
+          evictLowestStrengthMemory(agent, gen);
+        }
         const entry = {
           id: nextMemoryId(),
           kind: "resource_site",
@@ -905,10 +943,8 @@ function updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId
           strength: 1
         };
         agent.memories.push(entry);
-        if (key >= 0) {
-          tileIndexEntries[key] = entry;
-          tileIndexStamps[key] = gen;
-        }
+        tileIndexEntries[key] = entry;
+        tileIndexStamps[key] = gen;
       }
     }
     if (isFertileBiome(tile.biome) && (tile.plantedSeeds >= 0.05 || tile.cultivation >= 0.08)) {
@@ -919,12 +955,28 @@ function updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId
         1
       );
       const key = tileMemKey(tile.x, tile.y, 1);
-      if (key >= 0 && tileIndexStamps[key] === gen) {
-        const existing = tileIndexEntries[key];
+      const existing = key >= 0 && tileIndexStamps[key] === gen ? tileIndexEntries[key] : void 0;
+      if (existing && existing.kind === "crop_plot" && existing.x === tile.x && existing.y === tile.y) {
         existing.tick = tick;
         existing.valence = valence;
         existing.strength = 1;
-      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+      } else if (key < 0) {
+        recordMemory(
+          agent.memories,
+          {
+            kind: "crop_plot",
+            tick,
+            x: tile.x,
+            y: tile.y,
+            valence,
+            strength: 1
+          },
+          nextMemoryId
+        );
+      } else {
+        if (agent.memories.length >= MAX_MEMORY_ENTRIES) {
+          evictLowestStrengthMemory(agent, gen);
+        }
         const entry = {
           id: nextMemoryId(),
           kind: "crop_plot",
@@ -936,10 +988,8 @@ function updateAgentMemoryFromPerception(agent, visibleTiles, tick, nextMemoryId
           strength: 1
         };
         agent.memories.push(entry);
-        if (key >= 0) {
-          tileIndexEntries[key] = entry;
-          tileIndexStamps[key] = gen;
-        }
+        tileIndexEntries[key] = entry;
+        tileIndexStamps[key] = gen;
       }
     }
   }
@@ -1098,7 +1148,7 @@ function stepAgentBiologyAndUtility(agent, world, season, tick, ticksPerYear, pr
   const ownerIdForTrespass = currentTile && currentTile.markerAgentId !== null ? currentTile.markerAgentId : null;
   const trespassEligible = currentTile !== void 0 && isFertileBiome(currentTile.biome) && currentTile.markerStrength >= 0.25 && ownerIdForTrespass !== null && ownerIdForTrespass !== agent.id && (agent.trust[ownerIdForTrespass] ?? 0) < 0.35 && (currentTile.cachedFood > 0.3 || currentTile.cultivation >= 0.2 && currentTile.foodStock >= 0.5) && !canWithdrawAuthorized && agent.hunger >= 60 && agent.inventoryFood < 2;
   const trespassUtility = trespassEligible ? clamp((agent.hunger - 45) / 55, 0, 1) * 0.55 + agent.traits.aggression * 0.3 + agent.traits.riskTolerance * 0.2 - agent.normRespect * 0.55 - (agent.trust[ownerIdForTrespass] ?? 0) * 0.25 : 0;
-  const trespassScore = trespassEligible && maxInv - agent.inventoryFood > 0.05 ? 0.5 + trespassUtility * 0.5 : 0;
+  const trespassScore = trespassEligible && trespassUtility > 0.28 && maxInv - agent.inventoryFood > 0.05 ? 0.5 + trespassUtility * 0.5 : 0;
   let bestAction = "explore";
   let bestUtility = moveScore;
   if (eatScore > 0.25 && eatScore >= bestUtility) {
@@ -1498,16 +1548,7 @@ function stepAgentBiologyAndUtility(agent, world, season, tick, ticksPerYear, pr
 }
 
 // src/sim/emergence/emergence.ts
-function deriveSettlementStatus(ageYears, memberCount, peakMemberCount) {
-  if (peakMemberCount >= 5 && memberCount <= peakMemberCount * 0.6) {
-    return "declining";
-  }
-  if (ageYears < 3) return "emerging";
-  if (memberCount >= 4) return "established";
-  return "emerging";
-}
-function trackSettlementClusters(agents, world, previousClusters, nextSettlementSeq, yearTick, recentMediumTradesByLocation) {
-  const living = agents.filter((a) => a.alive);
+function findConnectedAgentClusters(living, maxDist = 3, minSize = 3) {
   const n = living.length;
   const adjacency = Array.from({ length: n }, () => []);
   for (let i = 0; i < n; i++) {
@@ -1515,7 +1556,7 @@ function trackSettlementClusters(agents, world, previousClusters, nextSettlement
       const a = living[i];
       const b = living[j];
       const dist = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
-      if (dist <= 3) {
+      if (dist <= maxDist) {
         adjacency[i].push(j);
         adjacency[j].push(i);
       }
@@ -1538,10 +1579,23 @@ function trackSettlementClusters(agents, world, previousClusters, nextSettlement
         }
       }
     }
-    if (group.length >= 3) {
+    if (group.length >= minSize) {
       clusters.push(group);
     }
   }
+  return clusters;
+}
+function deriveSettlementStatus(ageYears, memberCount, peakMemberCount) {
+  if (peakMemberCount >= 5 && memberCount <= peakMemberCount * 0.6) {
+    return "declining";
+  }
+  if (ageYears < 3) return "emerging";
+  if (memberCount >= 4) return "established";
+  return "emerging";
+}
+function trackSettlementClusters(agents, world, previousClusters, nextSettlementSeq, yearTick, recentMediumTradesByLocation) {
+  const living = agents.filter((a) => a.alive);
+  const clusters = findConnectedAgentClusters(living, 3, 3);
   const unmatchedPrior = new Set(
     previousClusters.map((_, idx) => idx)
   );
@@ -2898,28 +2952,36 @@ var SimulationEngine = class {
         this.trespassEventsCount += 1;
         const ev = outcome.trespassEvent;
         const owner = this.agents.find((a) => a.id === ev.ownerId);
-        if (owner && owner.alive && Math.abs(owner.x - ev.x) + Math.abs(owner.y - ev.y) <= PERCEPTION_RADIUS) {
+        const ownerPresent = Boolean(
+          owner && owner.alive && Math.abs(owner.x - ev.x) + Math.abs(owner.y - ev.y) <= PERCEPTION_RADIUS
+        );
+        const witnesses = [];
+        for (const w of this.agents) {
+          if (!w.alive || w.id === agent.id || w.id === ev.ownerId) continue;
+          if (Math.abs(w.x - ev.x) + Math.abs(w.y - ev.y) <= PERCEPTION_RADIUS) {
+            witnesses.push(w);
+          }
+        }
+        if (ownerPresent || witnesses.length > 0) {
           const aliveSet = new Set(
             this.agents.filter((a) => a.alive).map((a) => a.id)
           );
-          adjustPeerTrust(owner, agent.id, -0.45, aliveSet);
-          recordMemory(
-            owner.memories,
-            {
-              kind: "social_event",
-              tick: this.tick,
-              x: ev.x,
-              y: ev.y,
-              subjectId: agent.id,
-              valence: -0.85
-            },
-            this.nextMemoryId
-          );
-          for (const w of this.agents) {
-            if (!w.alive || w.id === agent.id || w.id === owner.id) continue;
-            if (Math.abs(w.x - ev.x) + Math.abs(w.y - ev.y) > PERCEPTION_RADIUS) {
-              continue;
-            }
+          if (ownerPresent && owner) {
+            adjustPeerTrust(owner, agent.id, -0.45, aliveSet);
+            recordMemory(
+              owner.memories,
+              {
+                kind: "social_event",
+                tick: this.tick,
+                x: ev.x,
+                y: ev.y,
+                subjectId: agent.id,
+                valence: -0.85
+              },
+              this.nextMemoryId
+            );
+          }
+          for (const w of witnesses) {
             adjustPeerTrust(
               w,
               agent.id,
@@ -2947,7 +3009,7 @@ var SimulationEngine = class {
             actorIds: [agent.id, ev.ownerId],
             location: { x: ev.x, y: ev.y },
             summary: `${agent.id} trespassed on ${ev.ownerId}'s plot at (${ev.x}, ${ev.y}) and took ${ev.taken.toFixed(2)} food`,
-            cause: `property_trespass: marker=${ev.source}, utility=${ev.utility.toFixed(2)}, normRespect=${ev.normRespect.toFixed(2)}`
+            cause: `property_trespass: marker=${ev.source}, utility=${ev.utility.toFixed(2)}, normRespect=${ev.normRespect.toFixed(2)}, ownerPresent=${ownerPresent}, witnessCount=${witnesses.length}`
           });
         }
       }

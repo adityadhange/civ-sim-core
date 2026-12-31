@@ -19,7 +19,6 @@ import {
   hasRecentHazardAt,
   MAX_MEMORY_ENTRIES,
   recordMemory,
-  MEMORY_MIN_STRENGTH,
   type MemoryEntry,
 } from './memory.js';
 import { isOstracizedBy } from '../interactions/norms.js';
@@ -289,6 +288,37 @@ function tileMemKey(x: number, y: number, kindCode: number): number {
   return key;
 }
 
+/**
+ * Evicts the lowest-strength memory to mirror recordMemory() capacity semantics.
+ * Clears the evicted entry's generation stamp so no stale tile index reference remains.
+ */
+function evictLowestStrengthMemory(agent: AgentState, gen: number): void {
+  let lowestIdx = 0;
+  for (let i = 1; i < agent.memories.length; i++) {
+    if (agent.memories[i]!.strength < agent.memories[lowestIdx]!.strength) {
+      lowestIdx = i;
+    }
+  }
+  const evicted = agent.memories[lowestIdx]!;
+  if (evicted.subjectId === undefined) {
+    let evictedKey = -1;
+    if (evicted.kind === 'resource_site') {
+      evictedKey = tileMemKey(evicted.x, evicted.y, 0);
+    } else if (evicted.kind === 'crop_plot') {
+      evictedKey = tileMemKey(evicted.x, evicted.y, 1);
+    }
+    if (
+      evictedKey >= 0 &&
+      tileIndexEntries[evictedKey] === evicted &&
+      tileIndexStamps[evictedKey] === gen
+    ) {
+      tileIndexStamps[evictedKey] = 0;
+      tileIndexEntries[evictedKey] = undefined;
+    }
+  }
+  agent.memories.splice(lowestIdx, 1);
+}
+
 export function updateAgentMemoryFromPerception(
   agent: AgentState,
   visibleTiles: TileState[],
@@ -332,12 +362,36 @@ export function updateAgentMemoryFromPerception(
     if (tile.foodStock >= 2.5) {
       const valence = clamp(tile.foodStock / Math.max(1, tile.maxFoodStock), 0.1, 1);
       const key = tileMemKey(tile.x, tile.y, 0);
-      if (key >= 0 && tileIndexStamps[key] === gen) {
-        const existing = tileIndexEntries[key]!;
+      const existing =
+        key >= 0 && tileIndexStamps[key] === gen
+          ? tileIndexEntries[key]
+          : undefined;
+      if (
+        existing &&
+        existing.kind === 'resource_site' &&
+        existing.x === tile.x &&
+        existing.y === tile.y
+      ) {
         existing.tick = tick;
         existing.valence = valence;
         existing.strength = 1.0;
-      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+      } else if (key < 0) {
+        recordMemory(
+          agent.memories,
+          {
+            kind: 'resource_site',
+            tick,
+            x: tile.x,
+            y: tile.y,
+            valence,
+            strength: 1.0,
+          },
+          nextMemoryId
+        );
+      } else {
+        if (agent.memories.length >= MAX_MEMORY_ENTRIES) {
+          evictLowestStrengthMemory(agent, gen);
+        }
         const entry: MemoryEntry = {
           id: nextMemoryId(),
           kind: 'resource_site',
@@ -349,10 +403,8 @@ export function updateAgentMemoryFromPerception(
           strength: 1.0,
         };
         agent.memories.push(entry);
-        if (key >= 0) {
-          tileIndexEntries[key] = entry;
-          tileIndexStamps[key] = gen;
-        }
+        tileIndexEntries[key] = entry;
+        tileIndexStamps[key] = gen;
       }
     }
 
@@ -367,12 +419,36 @@ export function updateAgentMemoryFromPerception(
         1.0
       );
       const key = tileMemKey(tile.x, tile.y, 1);
-      if (key >= 0 && tileIndexStamps[key] === gen) {
-        const existing = tileIndexEntries[key]!;
+      const existing =
+        key >= 0 && tileIndexStamps[key] === gen
+          ? tileIndexEntries[key]
+          : undefined;
+      if (
+        existing &&
+        existing.kind === 'crop_plot' &&
+        existing.x === tile.x &&
+        existing.y === tile.y
+      ) {
         existing.tick = tick;
         existing.valence = valence;
         existing.strength = 1.0;
-      } else if (agent.memories.length < MAX_MEMORY_ENTRIES) {
+      } else if (key < 0) {
+        recordMemory(
+          agent.memories,
+          {
+            kind: 'crop_plot',
+            tick,
+            x: tile.x,
+            y: tile.y,
+            valence,
+            strength: 1.0,
+          },
+          nextMemoryId
+        );
+      } else {
+        if (agent.memories.length >= MAX_MEMORY_ENTRIES) {
+          evictLowestStrengthMemory(agent, gen);
+        }
         const entry: MemoryEntry = {
           id: nextMemoryId(),
           kind: 'crop_plot',
@@ -384,10 +460,8 @@ export function updateAgentMemoryFromPerception(
           strength: 1.0,
         };
         agent.memories.push(entry);
-        if (key >= 0) {
-          tileIndexEntries[key] = entry;
-          tileIndexStamps[key] = gen;
-        }
+        tileIndexEntries[key] = entry;
+        tileIndexStamps[key] = gen;
       }
     }
   }
@@ -752,7 +826,9 @@ export function stepAgentBiologyAndUtility(
       (agent.trust[ownerIdForTrespass!] ?? 0) * 0.25
     : 0;
   const trespassScore =
-    trespassEligible && maxInv - agent.inventoryFood > 0.05
+    trespassEligible &&
+    trespassUtility > 0.28 &&
+    maxInv - agent.inventoryFood > 0.05
       ? 0.5 + trespassUtility * 0.5
       : 0;
 

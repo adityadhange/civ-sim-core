@@ -11,39 +11,71 @@ export interface DerivedSettlement {
 }
 
 /**
+ * Pure read-only transitive connected components of living agents
+ * (Manhattan distance <= maxDist, component size >= minSize).
+ * Uses DFS; never mutates AgentState or TileState.
+ */
+export function findConnectedAgentClusters(
+  living: readonly AgentState[],
+  maxDist = 3,
+  minSize = 3
+): AgentState[][] {
+  const n = living.length;
+  const adjacency: number[][] = Array.from({ length: n }, () => []);
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const a = living[i]!;
+      const b = living[j]!;
+      const dist = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+      if (dist <= maxDist) {
+        adjacency[i]!.push(j);
+        adjacency[j]!.push(i);
+      }
+    }
+  }
+
+  const visited = new Array<boolean>(n).fill(false);
+  const clusters: AgentState[][] = [];
+  for (let i = 0; i < n; i++) {
+    if (visited[i]) continue;
+    const group: AgentState[] = [];
+    const stack = [i];
+    visited[i] = true;
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      group.push(living[cur]!);
+      for (const nb of adjacency[cur]!) {
+        if (!visited[nb]) {
+          visited[nb] = true;
+          stack.push(nb);
+        }
+      }
+    }
+    if (group.length >= minSize) {
+      clusters.push(group);
+    }
+  }
+  return clusters;
+}
+
+/**
  * Layer 4: Purely derived readouts of emergent spatial clusters and living knowledge.
  * Never mutates simulation rules or unlocks top-down capabilities.
  */
 export function deriveSettlementClusters(agents: AgentState[]): DerivedSettlement[] {
   const living = agents.filter((a) => a.alive);
-  const visited = new Set<string>();
   const clusters: DerivedSettlement[] = [];
 
-  for (const seedAgent of living) {
-    if (visited.has(seedAgent.id)) continue;
-    const group: AgentState[] = [seedAgent];
-    visited.add(seedAgent.id);
-
-    for (const other of living) {
-      if (visited.has(other.id)) continue;
-      const dist = Math.abs(other.x - seedAgent.x) + Math.abs(other.y - seedAgent.y);
-      if (dist <= 3) {
-        group.push(other);
-        visited.add(other.id);
-      }
-    }
-
-    if (group.length >= 3) {
-      const cx = Math.round(group.reduce((s, a) => s + a.x, 0) / group.length);
-      const cy = Math.round(group.reduce((s, a) => s + a.y, 0) / group.length);
-      const avgCoop = group.reduce((s, a) => s + a.traits.cooperation, 0) / group.length;
-      clusters.push({
-        x: cx,
-        y: cy,
-        memberIds: group.map((a) => a.id),
-        avgCooperation: avgCoop,
-      });
-    }
+  for (const group of findConnectedAgentClusters(living, 3, 3)) {
+    const cx = Math.round(group.reduce((s, a) => s + a.x, 0) / group.length);
+    const cy = Math.round(group.reduce((s, a) => s + a.y, 0) / group.length);
+    const avgCoop = group.reduce((s, a) => s + a.traits.cooperation, 0) / group.length;
+    clusters.push({
+      x: cx,
+      y: cy,
+      memberIds: group.map((a) => a.id),
+      avgCooperation: avgCoop,
+    });
   }
 
   return clusters;
@@ -84,41 +116,7 @@ export function trackSettlementClusters(
   recentMediumTradesByLocation: Readonly<Record<string, MediumTradeCounts>>
 ): TrackedSettlementsResult {
   const living = agents.filter((a) => a.alive);
-  const n = living.length;
-  const adjacency: number[][] = Array.from({ length: n }, () => []);
-  for (let i = 0; i < n; i++) {
-    for (let j = i + 1; j < n; j++) {
-      const a = living[i]!;
-      const b = living[j]!;
-      const dist = Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
-      if (dist <= 3) {
-        adjacency[i]!.push(j);
-        adjacency[j]!.push(i);
-      }
-    }
-  }
-
-  const visited = new Array<boolean>(n).fill(false);
-  const clusters: AgentState[][] = [];
-  for (let i = 0; i < n; i++) {
-    if (visited[i]) continue;
-    const group: AgentState[] = [];
-    const stack = [i];
-    visited[i] = true;
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      group.push(living[cur]!);
-      for (const nb of adjacency[cur]!) {
-        if (!visited[nb]) {
-          visited[nb] = true;
-          stack.push(nb);
-        }
-      }
-    }
-    if (group.length >= 3) {
-      clusters.push(group);
-    }
-  }
+  const clusters = findConnectedAgentClusters(living, 3, 3);
 
   const unmatchedPrior = new Set<number>(
     previousClusters.map((_, idx) => idx)
