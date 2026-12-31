@@ -3,7 +3,7 @@
 - **Target Repository:** `adityadhange/civ-sim-core`
 - **Branch:** `docs/rfc-m6` (this document is the only file on this branch)
 - **Baseline `main` SHA inspected:** `6d8e6cf` (`6d8e6cf603266f81d579b5037ed0c313ced67371`, PR #2 merge of M5.1 shadow integration; M5.0 + locked M5 RFC + `v0.4.1`)
-- **Unmerged refs inspected strictly read-only:** `origin/docs/m5-4-experiments` @ `5028e2c` (`docs/M5-4-EXPERIMENTS-PLAN.md`). No `origin/docs/m5-3-spec` or `origin/feat/m5-2-*` branches exist on the remote at inspection time (full branch list: `main`, `docs/m5-4-experiments`, `docs/rfc-m5`, `feat/m5-0-foundation`, `feat/m5-1-shadow`, `feat/milestone-4`).
+- **Unmerged refs inspected strictly read-only:** `origin/docs/m5-4-experiments` @ `5028e2c` (`docs/M5-4-EXPERIMENTS-PLAN.md`). No `origin/docs/m5-3-spec` or `origin/feat/m5-2-*` branches exist on the remote at inspection time (remote branch list: `main`, `docs/m5-4-experiments`, `docs/rfc-m6`, `docs/rfc-m7`; old merged feature branches do not exist on the remote).
 - **Status:** Architecture-only RFC. Zero code, test, config, bundle, or existing-doc modifications.
 - **Scope guardrails honored:** exactly one new file (`docs/RFC-M6-INTERACTION-PRIMITIVES-AND-ROLES.md`); no edits to `src/`, `src/tests/`, `dist/`, `package.json`, `package-lock.json`, `tsconfig.json`, `vitest.config.ts`, `vitest.setup.ts`, `.gitignore`, `.nojekyll`, `.github/workflows/publish-engine.yml`, or any existing `docs/` file; no touching any existing branch; no `npm` commands.
 
@@ -26,7 +26,7 @@ M6 interacts with the six **Approved Decisions (Locked — 2026-12-31)** (RFC-M5
 | 3. Unified `KnowledgeEntry[]` with `MAX_KNOWLEDGE_ENTRIES = 24` and O(1) Welford `RunningOutcomeStats` | M6 reuses `KnowledgeEntry` as a first-class transfer payload (Section 3.1 `offer`) and reuses the same O(1) Welford pattern for its new bounded counters (Section 4.1); no unbounded outcome history arrays anywhere. |
 | 4. Hybrid experimentation gate (`foodSecure` + desperation probe) | M6 does not modify the gate; the `request` primitive's urgency derives from the same biological state (`hunger`, `energy`, season) already read by the gate. |
 | 5. Raw materials only (`food`, `wood`, `stone`), extensible `registerMaterial` | M6 builds competence on `deriveDomainKey` + material-property domains so a registered synthetic material (e.g. `clay`) spawns competence and role domains with zero enum edits (Sections 5.2, 5.6). |
-| 6. Full annual keyframes through v0.5 with compact deterministic keys and O(1) Welford stats | M6 extends the keyframe with bounded M6 state and re-analyzes size (Section 10.3); stripping dead-agent ephemeral queues is evaluated, byte-identity of rewind preserved. |
+| 6. Full annual keyframes through v0.5 with compact deterministic keys and O(1) Welford stats | M6 extends the keyframe with bounded M6 state and re-analyzes size (Section 10.3). At `6d8e6cf` no dead-agent stripping occurs: `cloneAgents()` clones every agent. M6 measures the full footprint first and allows stripping only after Section 10.3 math and rewind byte-identity tests prove it safe (Section 6.6). |
 
 Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, `wood`, `stone`: `RAW_MATERIAL_KEYS`, `src/sim/world/materials.ts` lines 171–175) and 360-tick years (`DEFAULT_TICKS_PER_YEAR`, `src/sim/agents/knowledge.ts` line 16; `WorldConfig.ticksPerSeason` default 90, `src/sim/contract.ts` line 10), with annual keyframes (`saveAnnualKeyframe`, `src/sim/engine.ts` lines 226–259).
 
@@ -54,7 +54,7 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 
 ## 2. Codebase Diagnosis & Hardcoded Coupling Audit (at `6d8e6cf`)
 
-### 2.1 Hardcoded social transactions in `src/sim/interactions/interactions.ts` (902 lines)
+### 2.1 Hardcoded social transactions in `src/sim/interactions/interactions.ts` (901 lines)
 
 | Coupling | Location (file:lines) | Detail |
 | --- | --- | --- |
@@ -83,10 +83,10 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 ### 2.3 Norms & property interactions
 
 - `src/sim/interactions/norms.ts` (80 lines): `PERCEPTION_RADIUS_LOCAL = 4` (line 3); `computeLocalReputation` 14–37 (`directTrust * 0.7 + gossipScore * 0.3`, gossip only from peers with `trustInPeer > 0.2`); `isOstracizedBy` 43–53 with the analytic fast path `0.7 * direct - 0.3 > -0.35` (51) and the `-0.35` threshold (52); `isLocallyOstracizedByPeers` 60–79 (mean local reputation `<= -0.35`).
-- `src/sim/agents/agent.ts` (1331 lines): `PERCEPTION_RADIUS = 4` (49), `MAX_TRUST_PEERS = 40` (51), `trust: Record<string, number>` max 40 peers (77); cache `store_cache` gating `canStoreCache` 783–797 (`lastStoreTick >= 10`, marker owner or trust `>= 0.35`); authorized `withdraw_cache` 799–812; `trespassEligible` 818–829 and `trespassUtility` 830–836 (`(hunger-45)/55 * 0.55 + aggression*0.3 + riskTolerance*0.2 - normRespect*0.55 - trust*0.25`), `trespassScore` gate `> 0.28` (837–842).
-- `src/sim/engine.ts` (1268 lines): trespass event post-processing with owner-present checks and witness trust penalties at 423–442; `markerStrength`/`markerAgentId` live on `TileState`/`TileSnapshot` (`src/sim/contract.ts` 34–35, `src/sim/world/world.ts` 11; `MARKER_DECAY_PER_TICK = 0.00035`, world.ts line 9); `normRespect` on `AgentState` (agent.ts 89) and `AgentSnapshot` (contract.ts 69).
+- `src/sim/agents/agent.ts` (1330 lines): `PERCEPTION_RADIUS = 4` (49), `MAX_TRUST_PEERS = 40` (51), `trust: Record<string, number>` max 40 peers (77); cache `store_cache` gating `canStoreCache` 783–797 (`lastStoreTick >= 10`, marker owner or trust `>= 0.35`); authorized `withdraw_cache` 799–812; `trespassEligible` 818–829 and `trespassUtility` 830–836 (`(hunger-45)/55 * 0.55 + aggression*0.3 + riskTolerance*0.2 - normRespect*0.55 - trust*0.25`), `trespassScore` gate `> 0.28` (837–842).
+- `src/sim/engine.ts` (1267 lines): trespass event post-processing with owner-present checks and witness trust penalties at 423–442; `markerStrength`/`markerAgentId` live on `TileState`/`TileSnapshot` (`src/sim/contract.ts` 34–35, `src/sim/world/world.ts` 11; `MARKER_DECAY_PER_TICK = 0.00035`, world.ts line 9); `normRespect` on `AgentState` (agent.ts 89) and `AgentSnapshot` (contract.ts 69).
 
-### 2.4 Fixed skill & role-like labels in `src/sim/agents/skills.ts` (189 lines) and `src/sim/contract.ts` (175 lines)
+### 2.4 Fixed skill & role-like labels in `src/sim/agents/skills.ts` (188 lines) and `src/sim/contract.ts` (174 lines)
 
 - `SkillKey` union (line 4) and `SKILL_KEYS = ['foraging','woodcutting','mining','crafting','farming']` (15–21).
 - `SKILL_FLOOR = 0.02` (23), `SKILL_DECAY_FACTOR = 0.992` (24), prior clamp `clampPrior` max 0.12 (31–34).
@@ -107,7 +107,7 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 | `KnowledgeEntry` | knowledge.ts 86–114, cap `MAX_KNOWLEDGE_ENTRIES = 24` (10), Welford `updateOutcomeStats` 229–256, `computeKnowledgeConfidence` 368–384 | Payload of knowledge-transfer offers; confidence feeds negotiation utility (Section 7.4). |
 | `ArtifactState` | `src/sim/world/materials.ts` 55–64; `combineMaterialsToArtifact` 228–403; `registerMaterial` 188–200; `DEFAULT_MATERIAL_REGISTRY` 131–169 | Transferable asset with exact `inputMassBreakdown` conservation; synthetic-material extensibility proof (Section 5.6). |
 | Shadow hooks | `src/sim/engine.ts`: `ensureShadowState` 707–711, `recordShadowKnowledge` 713–736, `applyShadowAfterTick` 738–862, `applyShadowTransmission` 909–977 | M6.1 mirrors this proven dual-write pattern (Section 9, Stage M6.1). |
-| Artifact cap | `MAX_TOOLS_PER_AGENT = 3` (`src/sim/agents/tools.ts` line 3) + shadow alignment `agent.artifacts = aligned` 1:1 with `agent.tools` (engine.ts 833–861) | Note: there is **no** `MAX_ARTIFACTS_PER_AGENT` constant at `6d8e6cf`; artifacts are capped transitively by tool slots. M6 transfer must respect exactly this invariant (≤ 3 artifacts, ids `shadow_<toolId>`). |
+| Artifact cap | `MAX_TOOLS_PER_AGENT = 3` (`src/sim/agents/tools.ts` line 3) + shadow alignment `agent.artifacts = aligned` 1:1 with `agent.tools` (engine.ts 833–861) | At `6d8e6cf` there is **no** `MAX_ARTIFACTS_PER_AGENT`; `agent.artifacts` is a derived `shadow_<toolId>` mirror of `agent.tools`. M6 must keep `shadow_*` read-only and add a separate experimental artifact class: `exp_artifact_*`, `MAX_ARTIFACTS_PER_AGENT = 3`, and `artifactMassLedger` accounting (`input`, `dudLost`, `salvaged`, `lost`). Never transfer, wear, or salvage a shadow mirror. |
 
 **Determinism hygiene flag:** `applyShadowTransmission` sorts teacher knowledge with `a.methodKey.localeCompare(b.methodKey)` (`src/sim/engine.ts` line 921). `localeCompare` is locale-dependent across JS runtimes, so this tie-break is a latent determinism risk. M6 introduces no new `localeCompare` anywhere and proposes replacing this single call with pure ASCII `<`/`>` comparison in the M6.2 stage (flagged as a one-line fix riding the M6 flag-free hygiene PR; see Sections 7.1 and 11.8).
 
@@ -128,7 +128,7 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 
 ### 3.0 Design axioms
 
-A1. **Strictly local:** every primitive requires `Manhattan(a, b) <= PERCEPTION_RADIUS` (agent.ts 49, = 4) and reads only the two agents' bounded state, nearby living peers, and the shared tile. No global queries.
+A1. **Strictly local:** every pair primitive requires `Manhattan(a, b) <= INTERACTION_RADIUS = 2` (matching the existing pair loop at interactions.ts 365–368). Observers and witnesses use `WITNESS_RADIUS = PERCEPTION_RADIUS = 4` (agent.ts 49; matching steal witnesses at interactions.ts 656–662 and the mediator scan at 181–182). A primitive reads only the two agents' bounded state, nearby living peers, and the shared tile. No global queries.
 A2. **Domain-neutral:** payloads are typed unions over existing assets (bulk good, `ArtifactState`, `KnowledgeEntry`, cache access grant, labor), never named transaction enums.
 A3. **Deterministic:** all randomness via the injected `PRNG` (`src/sim/prng.ts` 15–59); all orderings via pure ASCII `<`/`>` on ids/keys; all arithmetic clamped and finite.
 A4. **Atomic & conserved:** every state transition either fully applies or fully aborts; `|delta| < 1e-6` on every ledger-checked quantity (Section 3.4).
@@ -141,7 +141,7 @@ Shared types (proposed):
 ```ts
 type Payload =
   | { kind: 'bulk'; good: 'food' | 'wood' | 'stone'; qty: number }
-  | { kind: 'artifact'; artifactId: string }                    // exact ArtifactState move, no clone
+  | { kind: 'artifact'; artifactId: string }                    // exp_artifact_* only; shadow_* is never a payload
   | { kind: 'knowledge'; methodKey: string }                    // M5 transmitKnowledge handoff
   | { kind: 'cacheAccess'; tileX: number; tileY: number; untilTick: number }
   | { kind: 'labor'; action: ActionPrimitive; domainKey: string; targetX: number; targetY: number; effort: number };
@@ -169,20 +169,20 @@ interface PromiseRecord {
 1. **`offer`** — propose giving a `Payload`, optionally conditioned on a reciprocal `request` or deferred `promise` (`consideration?: { requested?: Payload; deferredPromise?: PromiseSpec }`). Zero demand = voluntary gift. Pure evaluation: builds an `OfferMsg` and scores it (Section 7.4); no state change.
 2. **`request`** — solicit a payload, access, assistance, knowledge transfer, or cooperation from a nearby living peer. Carries `urgency ∈ [0, 1]` derived from biological need/context (`hunger`, `inventoryFood`, season, `MAX_OPEN_PROMISES_PER_AGENT` headroom), mirroring the need factors already inside `computeStealUtility` (interactions.ts 118–127) and `trespassUtility` (agent.ts 830–836) — urgency is an input, never a scripted outcome.
 3. **`accept`** — commit to an offer or request. Executes an atomic immediate `transfer`, or instantiates a verifiable `PromiseRecord` for deferred fulfillment. Refuses (produces `reject`) if preconditions fail.
-4. **`reject`** — decline with exactly one bounded `ReasonCode`. Rejections update `recentBarterFailures`-style friction counters (reusing the `recentBarterFailures` semantics, agent.ts 92) and feed a bounded negative memory (`recordMemory`, `src/sim/agents/memory.ts` 44–87), but are **not** logged as individual chronicle events (Section 10.2).
-5. **`transfer`** — atomic, strictly conserved movement of bulk stock between two living agents, between an agent and a tile cache (`cachedFood/cachedWood/cachedStone`, world.ts 6–8, `MAX_TILE_CACHE_*`), of an `ArtifactState` between inventories (≤ `MAX_TOOLS_PER_AGENT = 3`), or of epistemic state via M5 `transmitKnowledge` (knowledge.ts 585–670, preserving `sourceAgentId` provenance). Never mints or clones mass; respects `getMaxInventoryFood` (agent.ts 109–114), `MAX_INVENTORY_WOOD = 6.0` / `MAX_INVENTORY_STONE = 4.0` (tools.ts 1–2).
-6. **`promise`** — create a `PromiseRecord` (schema above) with `deadlineTick > createdTick`, `witnessIds` = living agents within `PERCEPTION_RADIUS` other than the two parties (bounded to 4, ASCII-sorted by id), `trustAtStake = clamp(0.3 + 0.4 * mutualTrust, 0, 1)`. Enforces `MAX_OPEN_PROMISES_PER_AGENT` (Section 4.1).
+4. **`reject`** — decline with exactly one bounded `ReasonCode`. Rejections update `recentBarterFailures`-style friction counters (reusing the `recentBarterFailures` semantics, agent.ts 92) and feed a bounded negative memory (`recordMemory`, `src/sim/agents/memory.ts` 44–87) with valence `-0.3`; one reject alone cannot meet the `-0.55` grievance trigger (interactions.ts 143–160). Rejections are **not** logged as individual chronicle events (Section 10.2).
+5. **`transfer`** — atomic, strictly conserved movement of bulk stock between two living agents, between an agent and a tile cache (`cachedFood/cachedWood/cachedStone`, world.ts 6–8, `MAX_TILE_CACHE_*`), of an `exp_artifact_*` between inventories (≤ `MAX_ARTIFACTS_PER_AGENT = 3`; `shadow_*` is excluded), or of epistemic state via M5 `transmitKnowledge` (knowledge.ts 585–661) with a direct-reporter field (Section 3.4 P5). Never mints or clones mass; respects `getMaxInventoryFood` (agent.ts 109–114), `MAX_INVENTORY_WOOD = 6.0` / `MAX_INVENTORY_STONE = 4.0` (tools.ts 1–2).
+6. **`promise`** — create a `PromiseRecord` (schema above) with `deadlineTick > createdTick`, `witnessIds` = living agents within `WITNESS_RADIUS = 4` other than the two parties (bounded to `MAX_WITNESSES = 4`, selected by ASCII-smallest id), `trustAtStake = clamp(0.3 + 0.4 * mutualTrust, 0, 1)`. Enforces `MAX_OPEN_PROMISES_PER_AGENT = 6` across all open records where the agent is promisor or promisee (Section 4.1).
 7. **`keep`** — fulfill an open `PromiseRecord` at or before `deadlineTick` via atomic `transfer` or verified cooperative action execution. Updates reliability (Section 4.3); witnesses in `witnessIds` that are still alive and within `PERCEPTION_RADIUS` observe fulfillment and update their trust in the promisor positively, proportional to `trustAtStake`.
 8. **`break`** — default on an open record when `tick > deadlineTick`, or explicit repudiation before it. The resolver computes a **breach class** first:
-   - `voluntary`: promisor alive, `hunger < 85`, and held ≥ the owed quantity (or could have performed the restrained/labor action) at deadline — observers apply the full negative update.
-   - `involuntary`: promisor dead, `hunger >= 85`, or the owed stock verifiably lost externally (e.g. spoilage) — observers apply a reduced update (default multiplier 0.35, Section 8) and the record closes as `expired_incapacitated` (death) or `broken` with reduced valence.
+   - `voluntary`: promisor alive, `hunger < 65` (the legacy steal gate at interactions.ts 610), and held ≥ the owed quantity (or could have performed the restrained/labor action) at deadline — observers apply the full negative update.
+   - `involuntary`: promisor dead, `hunger >= 65`, owed stock verifiably lost externally (e.g. spoilage), or capacity blocked at delivery — observers apply a reduced update (default multiplier 0.35, Section 8) and the record closes as `expired_incapacitated` (death) or `broken` with reduced valence. The `hunger >= 65` branch is deliberate: it aligns with the legacy scarcity gate and prevents strategic starvation from escaping a voluntary breach.
    This distinction reuses exactly the observable facts witnesses can already perceive (position, `alive`, `hunger`, inventories) — no global registry.
-9. **`cooperate`** — coordinated multi-agent execution on a shared tile/task (co-tending a plot, shared cache maintenance, joint extraction/construction, active teaching session). Participants commit `effort ∈ (0, 1]`; the produced yield is split strictly according to the agreed terms recorded at formation (arbitrary share vector, e.g. proportional to effort, or fixed by the offer terms). **No hardcoded egalitarian or hierarchical split formula exists in the engine** — the split is data of the agreement. Each participant's effort and outcome feed their `competence` domain (Section 5) and the contribution summaries (Section 6.2).
+9. **`cooperate`** — coordinated multi-agent execution on a shared tile/task (co-tending a plot, shared cache maintenance, joint extraction/construction, active teaching session). Participants commit `effort ∈ (0, 1]`; the produced yield is split strictly according to the agreed `shareVector` recorded at formation (non-negative shares that sum to 1, e.g. proportional to effort or fixed by the offer terms). Any floating-point rounding remainder is assigned to the ASCII-smallest participant id, so the sum of credits equals the produced yield exactly. The proposal generator must expose the share vector as data; it must not silently default to 50/50. **No hardcoded egalitarian or hierarchical split formula exists in the engine** — the split is data of the agreement. Each participant's effort and outcome feed their `competence` domain (Section 5) and the contribution summaries (Section 6.2).
 10. **`contest`** — active challenge over a disputed resource, marked tile/cache, artifact, or unresolved breach. Sub-outcomes, chosen by deterministic scoring over local traits (`aggression`, `cooperation`), third-party presence (living peers within `PERCEPTION_RADIUS` and their `trust` stance), and relative `energy`/`health`:
     - `yield` / `concede` — challenger or holder backs down; possibly a `promise` of future restraint.
     - `mediated_settlement` — a third party's `offer` of arbitration terms, resolved via `accept` (this *replaces* the hardcoded mediator scan of `tryResolveDispute` interactions.ts 177–192 with an emergent proposal).
     - `intimidation` / `retreat` — posture exchange with energy cost, no mass movement.
-    - `scuffle` — physical contest with bounded energy/health cost (bounds inherited from the retaliation block, interactions.ts 267–283: energy −6, health −4 per event) and **atomic recovery** of at most the disputed quantity.
+    - `scuffle` — physical contest with bounded energy/health cost (bounds inherited from the retaliation block, interactions.ts 267–283: energy −6, health −4 per event, clamped to `[0, 100]`) and **atomic recovery** of at most the disputed quantity. Recovery is clamped to the offender's available stock and the winner's remaining capacity. If either party has `energy <= 0` or the opponent holds less than the disputed quantity, the sub-outcome degrades to `yield`/`concede` with zero mass movement; it must never create negative inventory or negative health.
 
 ### 3.2 Exact Legacy Equivalence Table
 
@@ -190,7 +190,7 @@ Every M1–M4 social behavior at `6d8e6cf` maps onto primitive compositions with
 
 | Legacy behavior (location at `6d8e6cf`) | M6 composition |
 | --- | --- |
-| Food share (`tryShare`, interactions.ts 549–601) | `offer(bulk food, zero demand)` → `accept` → `transfer`; trust/memory updates move from hardcoded bumps (560–561) into the accept/keep reliability updates. |
+| Food share (`tryShare`, interactions.ts 549–597, called at 599–601) | `offer(bulk food, zero demand)` → `accept` → `transfer`; trust/memory updates move from hardcoded bumps (560–561) into the accept/keep reliability updates. |
 | Scarcity theft (`trySteal`, 606–697) | `contest(tile-adjacent food)` with sub-outcome `scuffle`/`intimidation`; victim-side effect equivalent to the old health/trust penalties emerges from contest costs and witness observation. Theft remains *possible* (scarcity + low trust + aggression) but is no longer a named action. |
 | Direct barter (`tryExecuteBilateralBarter`, barter.ts 144–286) | `offer(bulk A qty, condition: request bulk B qty)` → `accept` → two `transfer`s (or one double-sided atomic transfer). The 3×3 `BULK_QTYS` lattice generalizes to utility-driven quantities (Section 7.4). |
 | Emergent medium trade (interactions.ts 409–445, 486–545) | Same chain as barter, where the requested side is a good the offerer itself learned to value from friction — `goodLiquidity` (kept as the learned liquidity state) enters the offer/accept utility premium (Section 7.4), preserving the M4 mechanism without the named "medium trade" branch. |
@@ -206,7 +206,7 @@ Every M1–M4 social behavior at `6d8e6cf` maps onto primitive compositions with
 
 ### 3.3 Novel Emergent Behaviors Enabled (impossible at v0.4.1)
 
-- **Deferred credit / IOU promises across winter:** autumn food surplus promised against spring wood (Experiment 6.1/11.1).
+- **Deferred credit / IOU promises across winter:** autumn food surplus promised against spring wood (Experiment 1, Section 11.2).
 - **Harvest-share labor pacts:** `cooperate` on a plot with a promised share of the germinated yield (`promise` with `owedPayload` quantified at formation).
 - **Mutual plot-respect non-aggression agreements:** bilateral `promise(promisedRestraint)` around marked tiles — property becomes a *negotiated* convention instead of only a marker threshold (agent.ts 790–792, 805–808).
 - **Conditional aid:** `offer` with `consideration.requested` = future labor or restraint.
@@ -219,14 +219,17 @@ Every M1–M4 social behavior at `6d8e6cf` maps onto primitive compositions with
 
 Preconditions for every mass-moving primitive (`transfer`, `keep` fulfillment, `cooperate` yield split, `contest` recovery):
 
-- P1: both parties `alive` and `Manhattan distance <= PERCEPTION_RADIUS` at the tick of execution (re-verified inside the transition, not trusted from proposal time).
-- P2: source stock ≥ quantity before mutation; capacity headroom (`getMaxInventoryFood`, `MAX_INVENTORY_WOOD/STONE`, `MAX_TILE_CACHE_*`, tool slot count) ≥ quantity on the receiving side.
-- P3: the transition applies all debits and credits in one synchronous block with no intervening PRNG draws or world mutation; any failed sub-step aborts the whole transition (rollback-free by construction: state is only mutated after all checks pass).
-- P4: artifacts move by identity (`tools.splice` + `push`, as barter.ts 260–275 already does); `inputMassBreakdown` is never recomputed on transfer, so M5 artifact mass is conserved by identity.
-- P5: knowledge transfer goes exclusively through `transmitKnowledge`/`verifyTransmittedKnowledge`, preserving `MAX_KNOWLEDGE_ENTRIES = 24` eviction and `sourceAgentId` provenance; epistemic handoff creates no duplicated `methodKey` ownership ambiguity (one entry per `methodKey` per agent, engine.ts 937–944).
-- P6: tile-cache transfers hit `world.ledger` exactly as the existing `store_cache`/`withdraw_cache` paths do (engine.ts conservation check `verifyConservation`, engine.ts ~1132–1160, stays authoritative).
+- P1: both parties `alive` and `Manhattan distance <= INTERACTION_RADIUS = 2` at the tick of execution (re-verified inside the transition, not trusted from proposal time). Witnesses/observers use `WITNESS_RADIUS = 4`.
+- P2: source stock ≥ quantity before mutation; capacity headroom (`getMaxInventoryFood`, `MAX_INVENTORY_WOOD/STONE`, `MAX_TILE_CACHE_*`, experimental artifact slot count) ≥ quantity on the receiving side **at execution time**. If capacity is lost between proposal and accept, the transition aborts with `reject('capacity_full')`; it never partially fills. A promise delivery blocked by capacity is treated as `involuntary` (`capacity_full`) in Section 3.1 item 8.
+- P3: the transition applies all debits and credits in one synchronous block with no intervening PRNG draws or world mutation; any failed sub-step aborts the whole transition (rollback-free by construction: state is only mutated after all checks pass). Multi-party `cooperate` computes all credits and the deterministic remainder before mutating any participant.
+- P4: only `exp_artifact_*` artifacts move by identity (`tools.splice` + `push`, as barter.ts 260–275 already does; `inputMassBreakdown` is never recomputed). `shadow_*` artifacts are read-only tool mirrors and are never transferable, wearable, salvageable, or ledger-counted. `artifactMassLedger` records `input`, `dudLost`, `salvaged`, and `lost` for experimental artifacts only.
+- P5: knowledge transfer goes exclusively through `transmitKnowledge`/`verifyTransmittedKnowledge`, preserving `MAX_KNOWLEDGE_ENTRIES = 24` eviction. The original inventor remains in `sourceAgentId`; a new direct-reporter field `reportedByAgentId` records the teacher who supplied this copy. A taught copy must never overwrite an existing `independentlyVerified: true` entry; merge keeps the verified entry or records the taught copy only when confidence is strictly higher and verified status is preserved (engine.ts 936–944 corrected). Epistemic handoff creates no duplicated `methodKey` ownership ambiguity.
+- P6: tile-cache transfers hit `world.ledger` exactly as the existing `store_cache`/`withdraw_cache` paths do (engine.ts conservation readout `getMultiResourceConservationTotals`, engine.ts 1131–1169, stays authoritative). `cacheAccess` grants expire at `untilTick` and are valid only while the tile marker/owner predicates at agent.ts 783–812 still permit access; marker expiry or owner change revokes the grant without moving mass.
+- P7: `cooperate` yield rounding uses the ASCII-smallest participant remainder rule in Section 3.1 item 9; `contest` recovery uses the clamps in item 10. Both preserve exact conservation within `1e-6`.
 
-Under P1–P6, for each tick: `Σ inventories + Σ tile stocks` changes only by the same ± quantity on both sides, hence `|delta| < 1e-6` holds for food, wood, stone, seeds (`MAX_PLANTED_SEEDS` accounting unchanged), and M5 artifact mass; the invariant test law 3 (`invariants.test.ts` line 78; milestone3.test.ts line 21) remains verifiable.
+**Experimental artifact storage contract:** `agent.artifacts` remains the read-only `shadow_<toolId>` mirror of `agent.tools`. Experimental artifacts live separately in optional `agent.experimentalArtifacts?: ExpArtifactState[]`, with ids `exp_artifact_<n>` from `nextExpArtifactSeq`. They are capped at `MAX_ARTIFACTS_PER_AGENT = 3`; `shadow_*` never counts against that cap and is never transferred, worn, salvaged, or ledger-counted. `artifactMassLedger` tracks `input`, `dudLost`, `salvaged`, and `lost` for experimental artifacts only.
+
+Under P1–P7, for each tick: `Σ inventories + Σ tile stocks` changes only by the same ± quantity on both sides, hence `|delta| < 1e-6` holds for food, wood, stone, seeds (`MAX_PLANTED_SEEDS` accounting unchanged), and experimental artifact mass; the invariant test law 3 (`invariants.test.ts` line 78; milestone3.test.ts line 21) remains verifiable.
 
 ---
 
@@ -234,10 +237,10 @@ Under P1–P6, for each tick: `Σ inventories + Σ tile stocks` changes only by 
 
 ### 4.1 Bounded Promise/Agreement Lifecycle
 
-- **`MAX_OPEN_PROMISES_PER_AGENT = 6`** (recommended). Justification: an agent already tracks ≤ 40 trust peers and ≤ 24 knowledge entries; promises are *actionally* binding, so the cap must be far below memory caps. 6 open promises × ~40 agents × ~200 bytes/record ≈ 48 KB peak, negligible against the ~1–2 MB keyframe budget (Section 10.3). At cap, `promise` returns `reject('competing_commitment')`.
-- **Cleanup:** on each deadline check pass, records transition deterministically: `kept`/`broken`/`expired_incapacitated`/`cancelled` records are removed from `agent.openPromises` immediately and summarized into bounded per-direction counters (Section 6.2). Dead parties: when an agent dies, all open records where it is promisor close as `expired_incapacitated` (feeding reduced observer updates); records where it is promisee close as `cancelled` with zero trust effect.
-- **Deterministic deadline checking order:** once per tick, before `resolveLocalInteractions`, iterate living agents in existing array order (agents are stored in deterministic insertion order, engine.ts 222, 572), and within each agent iterate `openPromises` sorted by `(deadlineTick asc, id ASCII asc)`.
-- **Rewind serialization:** `nextPromiseSeq` joins the keyframe sequence block (`AnnualKeyframe`, `src/sim/history/history.ts` 11–42, next to `nextAgentSeq`…`nextArtifactSeq` at 15–19); `openPromises` deep-clone via a new branch in `cloneAgents` (history.ts 62–82). See Section 10.4.
+- **`MAX_OPEN_PROMISES_PER_AGENT = 6`** (recommended). The cap counts every open record where the agent is promisor **or** promisee; a record is shared by both parties but only the promisor owns the transition. Justification: an agent already tracks ≤ 40 trust peers and ≤ 24 knowledge entries; promises are *actionally* binding, so the cap must be far below memory caps. 6 open promises × ~40 agents × ~200 bytes/record ≈ 48 KB peak, negligible against the measured M6 budget (Section 10.3). At cap, `promise` returns `reject('competing_commitment')`.
+- **Cleanup:** on each deadline check pass, records transition deterministically: `kept`/`broken`/`expired_incapacitated`/`cancelled` records are removed from both parties' `openPromises` immediately and summarized into bounded per-direction counters (Section 6.2). Dead parties: when an agent dies, all open records where it is promisor close as `expired_incapacitated` (feeding reduced observer updates); records where it is promisee close as `cancelled` with zero trust effect.
+- **Deterministic deadline checking order:** once per tick, before `resolveLocalInteractions`, iterate living agents in existing array order (agents are stored in deterministic insertion order, engine.ts 222, 572). Process a record only when the iterator agent is its promisor (skip promisee copies to avoid double-processing). Within each promisor, iterate `openPromises` sorted by `(deadlineTick asc, id ASCII asc)`.
+- **Rewind serialization:** `nextPromiseSeq` joins the keyframe sequence block (`AnnualKeyframe`, `src/sim/history/history.ts` 11–42, next to `nextAgentSeq`…`nextArtifactSeq` at 15–19); `openPromises`, `promiseReliability`, `competence`, `contribution`, and dependence records deep-clone via `cloneAgents` (history.ts 62–82). See Section 10.4.
 
 ### 4.2 Strictly Local Observability
 
@@ -251,9 +254,9 @@ Under P1–P6, for each tick: `Σ inventories + Σ tile stocks` changes only by 
 | --- | --- | --- |
 | Keep scalar `agent.trust[peerId]` (agent.ts 77) | Zero migration; every existing formula (norms.ts, barter.ts 151, interactions.ts everywhere) untouched; `MAX_TRUST_PEERS = 40` semantics unchanged; smallest keyframe footprint. | Conflates warmth, reliability, and competence; a reliable-but-cold expert and a warm-feckless friend are indistinguishable. |
 | Full multi-axis tuple per peer (benevolence, reliability, competence) × 40 peers | Richest differentiation. | 3× trust state and keyframe cost; every one of the ~20 existing trust read sites needs a migration rule; risk of subtle divergence between axes breaking the m5-shadow parity pinning (m5-shadow.test.ts line 35). |
-| **Recommended: scalar canonical + single derived reliability side-channel** | Keep `agent.trust[peerId]` as the single canonical scalar (all existing sites untouched). Add one bounded map `promiseReliability: Record<string, { kept: number; broken: number }>` (bounded to `MAX_TRUST_PEERS` entries with the same `setPeerTrust` eviction policy, agent.ts 116–139). Offer/accept utility and deference read a blend `0.75 * scalar + 0.25 * reliabilityScore(peer)`; only promise-creation pricing reads reliability directly. | One extra bounded map (≈ 40 × ~16 bytes/agent), rewind-cloned; a two-axis *effective* trust without rewriting the trust graph. |
+| **Recommended: scalar canonical + single derived reliability side-channel** | Keep `agent.trust[peerId]` as the single canonical scalar (all existing sites untouched). Add one bounded map `promiseReliability: Record<string, { kept: number; broken: number }>` (bounded to `MAX_TRUST_PEERS` entries; the same `setPeerTrust` eviction policy at agent.ts 116–139 must delete the matching key from both `trust` and `promiseReliability`, including dead-peer eviction). Offer/accept utility and deference read a blend `0.75 * scalar + 0.25 * reliabilityScore(peer)`; only promise-creation pricing reads reliability directly. | One extra bounded map (≈ 40 × ~24 bytes/agent), rewind-cloned; a two-axis *effective* trust without rewriting the trust graph. All peer-keyed maps must share eviction or keys become orphaned. |
 
-**Commitment:** scalar canonical + derived `promiseReliability` side-channel (Open Decision 1, Section 12.1). Migration notes: add the map in M6.1 (optional, default empty); `cloneAgents` clones it; `setPeerTrust` eviction mirrors into it; no existing formula changes in M6.1–M6.2.
+**Commitment:** scalar canonical + derived `promiseReliability` side-channel (Open Decision 1, Section 12.1). Migration notes: add the map in M6.1 (optional, default empty); `cloneAgents` clones it; `setPeerTrust` eviction mirrors into it and deletes dead-peer keys from both maps; no existing formula changes in M6.1–M6.2.
 
 ### 4.4 How Conventions Emerge Without Scripting
 
@@ -275,7 +278,7 @@ The rules are symmetric by construction; formally, for every rule r with paramet
 - **Markets:** liquidity premiums are bounded (`clampLiquidity [0.05, 1.0]`, interactions.ts 108–111) and only materialize under repeated friction; in a barter-sufficient ecology the premium ≈ 0 and bilateral exchange persists without any medium.
 - **Communal ownership:** markers and restraint promises are individual/bilateral; commons regimes (Section 4.4c) require sustained cooperation and enforcement, and dissolve when contribution stops (access grants expire at `untilTick`).
 
-The M6.4 sensitivity suite (Section 11.5) empirically verifies both directions: harsh-scarce/low-trust seeds must be able to end in hoarding + contest dominance, abundant/mixed seeds must be able to sustain promises and proto-commons, with **no simulation-code change between the two runs**.
+The M6.4 sensitivity suite (Section 11.6) empirically verifies both directions: harsh-scarce/low-trust seeds must be able to end in hoarding + contest dominance, abundant/mixed seeds must be able to sustain promises and proto-commons, with **no simulation-code change between the two runs**.
 
 ---
 
@@ -303,7 +306,7 @@ Stored as `agent.competence?: CompetenceEntry[]` (optional until the M6 flag def
 
 ### 5.2 Domain Key Alignment with M5
 
-`domainKey` is `deriveDomainKey(action, inputSignature)` (knowledge.ts 299–305) — e.g. `'combine:wood/hard-low'` style composite tokens — and, for property-flavored practice, the normalized material-property domain tag built from `MATERIAL_PROPERTY_AXES` (materials.ts 21–32). Consequence: practicing with a registered synthetic material `'clay'` (via `registerMaterial`, materials.ts 188–200) or a novel action context automatically spawns a distinct competence domain with **zero enum or switch changes** — the same zero-edit property M5 already proved for knowledge (`m5-foundation.test.ts` Test 4, line 361).
+`domainKey` is `deriveDomainKey(action, inputSignature)` (knowledge.ts 299–305) — actual format is `${action}:${material}:${propertyBand}:${quantityBand}`, for example `'combine:wood:2:1'` — and, for property-flavored practice, the normalized material-property domain tag built from `MATERIAL_PROPERTY_AXES` (materials.ts 21–32). Consequence: practicing with a registered synthetic material `'clay'` (via `registerMaterial`, materials.ts 188–200) or a novel action context automatically spawns a distinct competence domain with **zero enum or switch changes** — the same zero-edit property M5 already proved for knowledge (`m5-foundation.test.ts` Test 4, line 361).
 
 ### 5.3 Learning, Decay & Transfer
 
@@ -319,7 +322,7 @@ Stored as `agent.competence?: CompetenceEntry[]` (optional until the M6 flag def
 
 - Per agent: `mean = Σ mastery / n`, `peak = max mastery`; spread `= clamp01((peak - mean) / 0.8)` (0.8 kept from skills.ts 161 for comparability).
 - Pairwise divergence: mean L1 distance over the union of practiced domains (missing domains count as 0 mastery), normalized by the union size.
-- Sampling cap: if living count `N > 60`, sample the first 60 living agents in array order (deterministic; matches skills.ts 166's cap; optionally seeded via `prng` — recommended: plain first-60 for full determinism).
+- Sampling cap: if living count `N > 60`, sort living agents by ASCII `id` and sample the first 60 (deterministic and free of insertion-order bias; same sample size as skills.ts 166). Do not use `prng` for the sample.
 - Final: `clamp01(avgSpread * 0.65 + avgPairDiff * 0.35)` (weights kept from skills.ts 187).
 - Degenerate inputs verified: `N = 0` → 0; one agent with 1 domain → spread 0 (peak = mean) → index 0; flat identical 5-domain vectors → 0; 20-domain peaked vector → positive, never NaN (all divisions guarded by `n > 0` / `pairs > 0` as in skills.ts 147, 184).
 
@@ -340,10 +343,10 @@ farming    ← mean mastery of 'tend' domains
 ### 5.6 Extensibility Proof (synthetic `'clay'` end-to-end)
 
 1. Test calls `registerMaterial(DEFAULT_MATERIAL_REGISTRY, 'clay', { hardness: 0.2, rigidity: 0.35, workability: 0.9, … })` (materials.ts 188–200) — no module edits (proven pattern, m5-foundation.test.ts Test 4).
-2. An agent performs a `combine` action on a clay input during `applyShadowAfterTick` (engine.ts 863–907); `buildInputSignatureFromAction` (m5-bridge.ts 190–251) yields a signature whose primary is the clay property token; `deriveDomainKey` returns a fresh `'combine:clay-…'` key.
-3. `recordCompetencePractice` inserts `{ domainKey: 'combine:clay-…', mastery: prior + gain }` — no switch statement touched.
+2. An agent performs a `combine` action on a clay input during `applyShadowAfterTick` (engine.ts 863–907); `buildInputSignatureFromAction` (m5-bridge.ts 190–251) yields a signature whose primary is the clay material token; `deriveDomainKey` returns a fresh `'combine:clay:<propertyBand>:<quantityBand>'` key (for example `'combine:clay:2:1'`).
+3. `recordCompetencePractice` inserts `{ domainKey: 'combine:clay:2:1', mastery: prior + gain }` — no switch statement touched.
 4. `computeSpecializationIndexV2` includes the new domain in unions/spreads; the specialization readout moves without code change.
-5. If the agent's clay practice benefits others (e.g. via a `cooperate` build), peers' `MetaKnowledgeEntry`/`peerHints` (knowledge.ts 116–122, engine.ts 969–976) begin pointing at them for `'combine:clay-…'` → recognized expertise for a material that did not exist at design time (Section 6.3), with zero edits to `skills.ts` enums or switch tables. ∎
+5. If the agent's clay practice benefits others (e.g. via a `cooperate` build), peers' `MetaKnowledgeEntry`/`peerHints` (knowledge.ts 116–122, engine.ts 969–976) begin pointing at them for `'combine:clay:2:1'` → recognized expertise for a material that did not exist at design time (Section 6.3), with zero edits to `skills.ts` enums or switch tables. ∎
 
 ---
 
@@ -352,9 +355,9 @@ farming    ← mean mastery of 'tend' domains
 The Emergence Audit's 5-stage distinction is modeled with a hard separation: stages 1–4 are Layer 2 state; stage 5 is a Layer 4 readout only.
 
 1. **Individual competence** — private `agent.competence[]` (Section 5). Never directly visible to peers.
-2. **Repeated observable contribution** — per-agent bounded summary of *other-benefiting* outcomes per `domainKey`: `contribution: Map<domainKey, { kept: number; acceptedOffersGiven: number; coopEffort: number; teachCount: number; lastContributionTick: number }>`, capped to 12 domain keys (eviction: lowest `kept + coopEffort`, ASCII tie-break), with exponential aging `* 0.97` per season (cadence aligned with `goodLiquidity` decay, engine.ts 647–650). Solo foraging that benefits nobody contributes **nothing** to this summary.
+2. **Repeated observable contribution** — per-agent bounded summary of *other-benefiting* outcomes per `domainKey`, stored as a JSON-safe object, not a `Map`: `contribution: Record<string, { kept: number; acceptedOffersGiven: number; coopEffort: number; teachCount: number; lastContributionTick: number }>`, capped to `MAX_CONTRIBUTION_DOMAINS = 12` keys (eviction: lowest `kept + coopEffort`, ASCII tie-break; canonical serialization sorts keys by ASCII). Exponential aging is `* 0.97` per season (cadence aligned with `goodLiquidity` decay, engine.ts 647–650). Solo foraging that benefits nobody contributes **nothing** to this summary.
 3. **Socially recognized expertise** — purely derived: agent X is "recognized for d" in the eyes of observer O when O's `peerHints` (knowledge.ts 116–122, cap `MAX_PEER_HINTS = 12`) contains X for `domainKey d` with `perceivedReliability >= 0.5` (matching `findTrustedKnowers`' default threshold, knowledge.ts 883–902). Zero global role labels; recognition is per-observer and decays with hint strength.
-4. **Structural dependence** — bounded read-only tracker: for each living agent Y, how much of Y's net received food/wood/stone/artifacts/teaching/mediation in the last 2 seasons originated from agent X, expressed as a normalized incoming dependence ratio per domainKey (`dependRatio[X][d] ∈ [0, 1]`), plus a network vulnerability scalar (`maxX dependRatio`). Bounded: only the top 6 incoming sources per agent per season window are retained (ASCII tie-breaks), recomputed from the same transfer counters the ledger already observes — Layer 4 consumes these; it never mutates them.
+4. **Structural dependence** — bounded read-only tracker: for each living agent Y, how much of Y's net received food/wood/stone/experimental artifacts/teaching/mediation in the last 2 seasons originated from agent X, expressed as a normalized incoming dependence ratio per domainKey (`dependRatio[X][d] ∈ [0, 1]`), plus a network vulnerability scalar (`maxX dependRatio`). Store as JSON-safe arrays/records, not `Map`/`Set`. Bounded: only the top `MAX_DEPENDENCE_SOURCES = 6` incoming sources per agent per season window are retained (ASCII tie-breaks), recomputed from the same transfer counters the ledger already observes. Layer 4 consumes these; it never mutates them.
 5. **Persistent social arrangement / recognized role** — `src/sim/emergence/roles.ts` (proposed) emits `RoleSnapshot[]` **only** when an agent accumulates, for ≥ 3 consecutive seasons (`K = 3`): (i) ≥ 3 distinct observers recognizing them for a shared domainKey (stage 3), (ii) contribution summary above the local 75th percentile for that domain (stage 2), and (iii) mean incoming dependence ratio ≥ 0.3 across ≥ 3 dependents (stage 4). The snapshot is `{ agentId, domainKeys, recognitionCount, dependentsCount, dependRatio, firstRecognizedSeason }` — a description, never a cause.
 
 ### 6.1 Zero Role-Gated Simulation Logic (hard guarantee)
@@ -363,15 +366,29 @@ Layer 2 action code MUST NEVER branch on snapshot role labels: no `if (agent.rol
 
 ### 6.2 Emergent Authority & Deference Without Government Enums
 
-Asymmetric deference arises *inside existing decision functions* as a preference weight, not a command channel: when evaluating `accept` on a `request`/`offer`/mediation `offer`, the utility includes `+ deferenceWeight(proposer) * 0.15`, where `deferenceWeight` is the evaluator's *own local* blend of recognition (its peerHints pointing at the proposer) and dependence (how much of its recent inflow came from the proposer). A high-recognition, high-dependence peer's requests get accepted more often; when trust collapses (scalar trust or reliability below −0.2, the barter floor of barter.ts 151–152), deference inverts into contest willingness. Leadership is therefore a moving equilibrium of others' local state — it can evaporate in one bad season, and no agent ever "holds office".
+Asymmetric deference arises *inside existing decision functions* as a preference weight, not a command channel: when evaluating `accept` on a `request`/`offer`/mediation `offer`, the utility includes `+ 0.15 * deferenceWeightLocal(evaluator, proposer)`. `deferenceWeightLocal` is strictly **Layer 2 evaluator-local state**: the evaluator's own `peerHints` pointing at the proposer plus its own bounded local inflow counters (Section 6.4). It never imports or reads `roles.ts`, `RoleSnapshot[]`, or a global tracker. The term is capped at `[0, 1]` and decays with local counters. A high-recognition, high-dependence peer's requests get accepted more often; when trust collapses (scalar trust or reliability below −0.2, the barter floor of barter.ts 151–152), deference inverts into contest willingness. Leadership is therefore a moving equilibrium of others' local state — it can evaporate in one bad season, and no agent ever "holds office".
 
 ### 6.3 Fragility & Mortality
 
-On death or local ostracism (`isLocallyOstracizedByPeers`, norms.ts 60–79, already computed per keyframe at engine.ts 1015–1018) of a recognized specialist: recognition instances referencing the dead agent are excluded immediately (dead agents are skipped everywhere, e.g. norms.ts 24, engine.ts 1015) and structural dependence edges into them are severed in the next recomputation — there is no persistence of roles beyond the person. Downstream dependents face the shortfall with exactly the tools already specified: substitute goods, re-directed `request`s, own re-specialization (competence practice, Section 5.3), or hunger. **Zero instant guild replacement** — no rule searches for a "successor".
+On death or local ostracism (`isLocallyOstracizedByPeers`, norms.ts 60–79, already computed per keyframe at engine.ts 1015–1018) of a recognized specialist: the readout excludes that agent immediately. Dead agents and locally ostracized agents are filtered before recognition counts and dependence edges are computed; structural dependence edges into them are severed at the next recomputation, and no Layer 2 decision reads a stale role. There is no persistence of roles beyond the person and no global role cache. Downstream dependents face the shortfall with exactly the tools already specified: substitute goods, re-directed `request`s, own re-specialization (competence practice, Section 5.3), or hunger. **Zero instant guild replacement** — no rule searches for a "successor".
 
 ### 6.4 Settlement Integration
 
 `trackSettlementClusters` (emergence.ts 110–259) already derives per-settlement aggregates (`avgCooperation`, `avgNormRespect`, `avgLocalReputation`, `dominantFocus`, 172–201). M6 optionally annotates each `SettlementSnapshot` with read-only `roleDiversityCount` (distinct recognized domainKeys among members) and `dependenceConcentration` (max member dependRatio), computed from the same read-only trackers — clustering rules (`qualifies`, overlap `>= 0.4` or `dist <= 5`, emergence.ts 146–148) and all state mutations are untouched. Annotation lands in v0.6 as additive optional contract fields (Section 10.1).
+
+### 6.5 Deference, Incumbency & Circulation
+
+- `deferenceWeightLocal(evaluator, peer)` is bounded `[0, 1]`: for example, `clamp01(0.6 * recognitionShare + 0.4 * inflowShare)`, where both shares come only from the evaluator's own `peerHints` and bounded local inflow counters. No role snapshot is an input.
+- The deference bonus is capped at `0.15` per evaluation. It is added only to `accept` on a `request`, `offer`, or mediation offer; it never adds mass, never overrides capacity or conservation checks, and never creates command authority.
+- Incumbency risk: repeated acceptance can raise recognition and inflow, so M6.4 tests newcomers and challengers explicitly (Section 11.6). If a peer's scalar trust or promise reliability falls below `-0.2`, deference is multiplied by 0 (not inverted into an automatic contest roll); contest willingness remains driven by the normal trait/urgency/trust terms.
+- Circulation: local inflow counters decay per season (Section 6.2 item 4), and `peerHints` decay through existing knowledge decay. A high-deference peer can lose the bonus in one bad season; no office, rank, or persistent authority label exists.
+
+### 6.6 Role Mortality, Dead-Agent State & Keyframe Policy
+
+- Recognition and role snapshots include only living, non-locally-ostracized agents. Death or local ostracism removes the agent from recognition counts on the same readout computation; dependence edges into that agent are severed immediately in the next recomputation.
+- No global role table, successor search, or post-mortem credit exists. A dead specialist's competence, contribution, and promises do not pass to another agent. Open promises close as specified in Section 4.1.
+- At `6d8e6cf`, `saveKeyframe` calls `cloneAgents`, which clones `knowledge`, `peerHints`, and `artifacts` for **all** agents, living and dead. M6 does not assume dead-agent cognition is stripped.
+- M6 keyframe policy: keep full deterministic annual keyframes through M6.3. Measure full state with Section 10.3. Only after measurement may M6.4 remove transient dead-agent fields (`openPromises` already closed, expired `peerHints`, rejected-memory churn) if and only if rewind byte-identity and conservation tests still pass. Never strip fields read by replay, recognition, or conservation. Until then, keep full state and report the measured footprint.
 
 ---
 
@@ -379,7 +396,7 @@ On death or local ostracism (`isLocallyOstracizedByPeers`, norms.ts 60–79, alr
 
 ### 7.1 Deterministic bounded tick scheduler
 
-- **Pair discovery:** reuse the spatial tile-bucket pattern (interactions.ts 335–344) with the same `Manhattan <= 2` window (365–368). Iteration order over `living` is existing array order; within a tile bucket, neighbors are visited in insertion order; pair dedup via `seenPairs` keyed on deterministic living indices (377–384). No sorting by locale-sensitive keys anywhere; where a canonical order is needed (e.g. promise deadline queue, witness lists), sort by numeric key first and pure ASCII `<`/`>` string comparison second.
+- **Pair discovery:** reuse the spatial tile-bucket pattern (interactions.ts 335–344) with `Manhattan <= INTERACTION_RADIUS = 2` (365–368). Witness/mediator scans use `WITNESS_RADIUS = PERCEPTION_RADIUS = 4` (181–182, 656–662). Iteration order over `living` is existing array order; within a tile bucket, neighbors are visited in insertion order; pair dedup via `seenPairs` keyed on deterministic living indices (377–384). No sorting by locale-sensitive keys anywhere; where a canonical order is needed (e.g. promise deadline queue, witness lists), sort by numeric key first and pure ASCII `<`/`>` string comparison second.
 - **Per-agent per-tick proposal budget:** `MAX_PROPOSALS_PER_TICK = 2` initiated offers/requests/contests per agent per tick (recommended; range considered 1–2). Budget resets each tick; desperate-gating (7.3) can *raise* effective priority but never the cap.
 - **Per-pair cooldown:** `pairCooldownTicks = 20` after a `reject` (same value as the existing dispute cooldown, interactions.ts 165–166) and `lastTradeTick >= 25` semantics retained for accepted trades (398–399), preventing offer/reject and request/reject ping-pong.
 
@@ -396,13 +413,13 @@ immediateUtility  = Σ mu(payload gains) - Σ mu(payload costs)        // comput
 deferredUtility   = discount * E[fulfillment gain] - riskPenalty      // for promise-backed terms
 liquidityPremium  = goodLiquidity[good] * 0.42 * failures/(failures+3) // unchanged M4 formula, barter.ts 77–81
 knowledgeValue    = f(KnowledgeEntry.confidence, valence)             // M5 confidence, knowledge.ts 368–384
-trustTerm         = 0.55 * trust(peer) + 0.25 * reliabilityScore(peer) // Section 4.3 blend
-deferenceTerm     = 0.15 * deferenceWeight(peer)                      // Section 6.2 (Layer-4-derived, read-only)
+trustTerm         = 0.45 * trust(peer) + 0.10 * reliabilityScore(peer) // 0.55 total, matching legacy share trust weight
+deferenceTerm     = 0.15 * deferenceWeightLocal(evaluator, peer)      // Layer 2 local peerHints + local inflow only (Section 6.5)
 traitTerms        = cooperation/aggression/curiosity weights as in computeShareUtility/StealUtility (interactions.ts 113–127)
 openPromiseRisk   = -(openPromises * 0.02) - breachHistoryPenalty      // Section 4.1 counters
 ```
 
-`accept` fires when `scoreOffer > 0.05` (the existing `minGain`, barter.ts 148) and preconditions pass; `reject` otherwise, with the `ReasonCode` derived from the first failed precondition in a fixed order (capacity → surplus → trust → utility → risk). There is no global price table, no currency unlock, and no medium list — the liquidity state (`goodLiquidity`, agent.ts 93) is the only "exchange memory", exactly as in M4.
+`scoreOffer` clamps the final scalar to `[-1, 1]`. `accept` fires when `scoreOffer > MIN_GAIN = 0.18` (matching the actual call site interactions.ts 401; the barter function's fallback default 0.05 at barter.ts 148 is not used by the M6 scheduler) and preconditions pass. `reject` otherwise, with the `ReasonCode` derived from the first failed precondition in a fixed order (capacity → surplus → trust → utility → risk). There is no global price table, no currency unlock, and no medium list — the liquidity state (`goodLiquidity`, agent.ts 93) is the only "exchange memory", exactly as in M4.
 
 ### 7.4 Cognitive cap reconciliation
 
@@ -414,6 +431,10 @@ openPromiseRisk   = -(openPromises * 0.02) - breachHistoryPenalty      // Sectio
 | `MAX_TRUST_PEERS` | 40 | agent.ts 51 | dead-peer-first, then lowest |v| (existing, agent.ts 123–137) |
 | `MAX_OPEN_PROMISES_PER_AGENT` | 6 (new) | Section 4.1 | **protected from spam:** open promises are never evicted by other systems; `promise` creation itself refuses at cap |
 | `MAX_COMPETENCE_DOMAINS` | 20 (new) | Section 5.1 | lowest mastery/stalest (competence is derivable, so it is the first thing shed under pressure) |
+| `MAX_ARTIFACTS_PER_AGENT` | 3 (new, `exp_artifact_*` only) | Section 2.5 / Section 3.4 | protected from shadow mirrors; only experimental artifacts count against this cap |
+| `MAX_CONTRIBUTION_DOMAINS` | 12 (new) | Section 6.2 | lowest `kept + coopEffort`, ASCII tie-break |
+| `MAX_DEPENDENCE_SOURCES` | 6 (new) | Section 6.2 | top 6 incoming sources only, ASCII tie-break |
+| `MAX_WITNESSES` | 4 (new) | Section 3.1 item 6 | ASCII-smallest living witnesses within `WITNESS_RADIUS` |
 
 Survival facts (hazard/plot memories) and active promises are explicitly shielded: promise records live outside the memory array; memory eviction (`evictLowestStrengthMemory`, agent.ts 304–329; `recordMemory` overflow, memory.ts 68–87) is unchanged and cannot touch promises.
 
@@ -425,7 +446,7 @@ Hot-loop estimate at N living agents (12–150), 36,000 ticks, single-fork Vites
 - Promise deadline sweep: O(N × ≤ 6) = ≤ 900 record checks/tick, each O(1).
 - Proposal scoring: ≤ 2 proposals/agent/tick, each O(payload × peers-in-radius) ≈ O(10) → ≤ 3,000 mu evaluations/tick worst case (mu is O(1) arithmetic, barter.ts 29–61).
 - Contribution/dependence recomputation: seasonal, O(N × ≤ 12 domains) — amortized ≈ 0/tick.
-- Total ≈ ≤ 8,000 extra O(1)-ish ops/tick over the M5 baseline; at ~2–3 M baseline ops/tick this stays well inside the existing 100-year budget (~40 s ceiling on Seeds 42 & 303; m5-shadow Test 6 already measures runtime+keyframe footprint, line 166). M6.4 adds explicit runtime assertions to `milestone6.test.ts` (Section 11.7).
+- Total ≈ ≤ 8,000 extra O(1)-ish ops/tick over the M5 baseline; at ~2–3 M baseline ops/tick this stays well inside the existing 100-year budget (~45 s ceiling on Seeds 42 & 303; m5-shadow Test 6 already measures runtime+keyframe footprint, line 166). M6.4 adds explicit runtime assertions to `milestone6.test.ts` (Section 11.8).
 
 ---
 
@@ -435,15 +456,16 @@ Hot-loop estimate at N living agents (12–150), 36,000 ticks, single-fork Vites
 | --- | --- | --- | --- | --- |
 | `MAX_PROPOSALS_PER_TICK` = 2 (1–2) | Favors fast talkers in dense settlements; suppresses slow deliberation in sparse ones | Vary 1↔2 on Seeds 42/303; measure offer/reject ratios & survival | Same family as bounded caps documented for memory/trust (ASSUMPTIONS § 2); must be listed with rationale |
 | `pairCooldownTicks` = 20 post-reject (10–40) | High values suppress renegotiation → favor stubborn hierarchies; low values favor nagging spam | Sweep 10/20/40; check ping-pong rate & medium emergence | Mirrors existing dispute cooldown (ASSUMPTIONS § 4 "Dispute resolution") |
-| Promise `deadlineTick` range (created + 90..720) | Long deadlines enable credit but invite strategic default | Cross-winter IOU experiment (11.1) with 180/360/540 | Must not become a scripted credit cycle (ASSUMPTIONS § 5 anti-threshold stance) |
-| Voluntary breach trust penalty = −0.5×trustAtStake; involuntary multiplier 0.35 (0.2–0.5) | High penalties favor honest-with-surplus agents; low penalties favor defectors (11.2 measures divergence) | Defector-injection experiment with 0.2/0.35/0.5 | Document as bias risk; symmetric: no moral label, just observer updates |
+| Promise `deadlineTick` range (created + 90..720) | Long deadlines enable credit but invite strategic default | Cross-winter IOU experiment (11.2) with 180/360/540 | Must not become a scripted credit cycle (ASSUMPTIONS § 5 anti-threshold stance) |
+| Voluntary breach trust penalty = −0.5×trustAtStake; involuntary multiplier 0.35 (0.2–0.5); voluntary hunger `< 65` | High penalties favor honest-with-surplus agents; low penalties favor defectors (11.3 measures divergence) | Defector-injection experiment with 0.2/0.35/0.5 | Document as bias risk; uses legacy steal gate 65, not 85; symmetric: no moral label, just observer updates |
 | Contest scuffle cost (energy −6, health −4, per event) | Mirrors retaliation block (interactions.ts 267–283); too cheap favors aggression, too dear pacifies | Sweep ±50%; contest rate vs survival | Same as documented retaliation costs in ASSUMPTIONS § 4 |
 | Competence gain 0.025 × (1 − m) × (0.6 + 0.8 × curiosity) | Kept from skills.ts 82 for comparability; may under-reward low-curiosity specialists | Compare v0.4.1 vs v0.6 specialization curves | Explicit continuity assumption to record |
 | Competence decay 0.992 / floor 0.02 | Kept from skills.ts 23–24 | Same biases as v0.4.1 (documented, ASSUMPTIONS § 3) | Re-validate under sparse domains (a rarely-practiced 20th domain decays identically) |
-| Transfer factor 0.004 × sim, sim ≥ 0.75 (OFF default) | ON could homogenize profiles (suppress specialization); OFF may under-adapt to new materials | Clay experiment with ON/OFF arms (11.4) | Must not create property-determinism (skill destiny) |
-| Contribution decay 0.97/season; window 2 seasons | Short windows favor episodic heroes; long windows fossilize reputations | Specialist-removal shock (11.3) recovery time | Layer-4-only constant; document that it cannot gate actions |
+| Transfer factor `+0.004 × sim × (1 − mastery2)`, `sim ≥ 0.75`, capped at <25% of practiced gain (OFF default) | ON could homogenize profiles (suppress specialization); OFF may under-adapt to new materials | Clay experiment with ON/OFF arms (11.5) | Must not create property-determinism (skill destiny); formula matches Section 5.3 |
+| Contribution decay 0.97/season; window 2 seasons | Short windows favor episodic heroes; long windows fossilize reputations | Specialist-removal shock (11.4) recovery time | Layer-4-only constant; document that it cannot gate actions |
 | Role recognition thresholds (rel ≥ 0.5, K = 3 seasons, depend ≥ 0.3, ≥ 3 observers) | Too lax → label spam; too strict → roles never emerge | Sweep ×0.5/×2 on abundant seeds | Layer-4 readout only; failure mode is "no roles", never "forced roles" |
-| Rejection memory valence −0.3 (−0.15..−0.5) | Harsh rejection memory chills all exchange; mild lets spam through | Measure post-reject offer rates | Symmetric with existing negative-valence memories (theft −0.9, interactions.ts 639) |
+| Rejection memory valence −0.3 (−0.15..−0.5) | Harsh rejection memory chills all exchange; mild lets spam through | Measure post-reject offer rates | Symmetric with existing negative-valence memories (theft −0.9, interactions.ts 639); one reject cannot meet the `-0.55` grievance trigger at interactions.ts 143–160 |
+| Trust/deference weights (`0.45 trust + 0.10 reliability + 0.15 deference`, `MIN_GAIN = 0.18`) | Deference can create Matthew effects; lower gain thresholds increase trade spam | Sweep weights and threshold 0.18↔0.25 on Seeds 42/303; track inequality and offer/reject ratios | Documented calibration; bounded `[0,1]` deference input; no hidden office |
 
 Every row above must be added to `docs/ASSUMPTIONS.md` in M6.4 (additive update allowed then; this RFC does not touch it), following the existing "Emergence bias / distortion" section pattern (ASSUMPTIONS § 1–4).
 
@@ -454,6 +476,160 @@ Every row above must be added to `docs/ASSUMPTIONS.md` in M6.4 (additive update 
 Every stage is an independently verifiable PR. `dist/v0.3/`, `dist/v0.4/` and (once published) `dist/v0.5/` are immutable; `.gitignore` gains only `!dist/v0.6/` at M6.4. Until M6.4, `package.json` stays at the current version and the bundle directory is unchanged.
 
 - **Stage M6.0 — Pure schemas & unit tests.** Add `src/sim/interactions/primitives.ts` (types + pure transition functions + `scoreOffer`), `src/sim/agents/competence.ts`, `src/sim/emergence/roles.ts` (types + pure helpers only). Zero engine behavior change; no `AgentState` mutation of live runs. New unit tests only. Verify: full existing suites pass untouched.
-- **Stage M6.1 — Shadow/dual-write integration.** Add `experimentalSocialPrimitives?: boolean` (default **false**) to engine config; when on, agents gain optional `competence?`, `openPromises?`, `promiseReliability?`, `contribution?` fields (mirroring M5's optional shadow fields, agent.ts 96–99); keyframe deep-cloning extended in `cloneAgents` (history.ts 62–82); exact SHA-256 parity check vs frozen v0.5 baseline with flag off (byte-identical runs, as m5-shadow Test 1 does for v0.4.1, line 35); keyframe byte measurement added (extending `getKeyframeStats`-style telemetry from [unmerged — `origin/docs/m5-4-experiments` `5028e2c`] M5.1 dependency table).
+- **Stage M6.1 — Shadow/dual-write integration.** Add `experimentalSocialPrimitives?: boolean` (default **false**) to engine config; when on, agents gain optional `competence?`, `openPromises?`, `promiseReliability?`, `contribution?`, `dependenceRecords?`, `experimentalArtifacts?` fields (mirroring M5's optional shadow fields, agent.ts 96–99); keyframe deep-cloning extended in `cloneAgents` (history.ts 62–82); exact SHA-256 parity check vs frozen v0.5 baseline with flag off (byte-identical runs, as m5-shadow Test 1 does for v0.4.1, line 35); keyframe byte measurement added via existing `getKeyframeStats` (engine.ts 1216) extended with M6 fields.
 - **Stage M6.2 — Extensible competence behind the flag.** With `experimentalSocialPrimitives = true`, gameplay reads switch from `agent.skills.X` (barter.ts 42/47/55–57; agent.ts 943/973/996/1054) to `agent.competence` (legacy fixed domains seeded 1:1 from `SKILL_KEYS` priors at flag-on conversion so behavior starts comparable); read-only `AgentSkillsSnapshot` projection active in `toAgentSnapshot` (Section 5.5); ride-along hygiene: replace the single `localeCompare` at engine.ts 921 with ASCII comparison. Flag off ⇒ identical behavior.
 - **Stage M6.3 — 10-primitive interaction engine behind the flag.** Flag on: `resolveLocalInteractions` delegates to the primitive scheduler; `tryShare`/`trySteal`/`tryExecuteBilateralBarter`/`tryResolveDispute`/`tryTeach`/trespass paths become legacy-only (flag off); `PromiseRecord` deadlines wired (Section 4.1); multi-axis/reliability trust blend (Section 4.3); `goodLiquidity` generalization into offer utility (Section 7.3); Layer 4 role/dependence readouts + settlement annotation (Section 6.4). Flag off ⇒ byte-identical legacy path, pinned by the SHA-256 parity harness from M6.1.
+- **Stage M6.4 — Experiments, sensitivity, v0.6 contract & packaging.** Run the 7+1 experiments and sensitivity suite (Section 11); add optional v0.6 contract fields and telemetry (Section 10.1); measure 100-year keyframe footprint and runtime against Section 10.3 budgets; run static purity checks (Section 11.8); update `docs/ASSUMPTIONS.md` with all new constants and bias rows (Section 8); add `!dist/v0.6/` to `.gitignore`, set `package.json` to `0.6.0`, and build `dist/v0.6/` only after all prior stages pass. `dist/v0.3/`, `dist/v0.4/`, and `dist/v0.5/` stay byte-identical.
+
+### 9.6 Invariant Preservation Across All Stages
+
+- Flag off: byte-identical snapshots, events, and rewind vs the frozen prior baseline (v0.5 baseline for M6.1–M6.4; existing v0.4.1 pin stays green).
+- Laws 1–6 (`docs/INVARIANTS.md`): determinism, numerical bounds, conservation (`|delta| < 1e-6` for food/wood/stone/seeds/tools and `artifactMassLedger` experimental mass), non-trivial survival envelope, strict instant Law 5, and event traceability remain mandatory.
+- No M6 state may add a global registry, `Map`/`Set` in serialized state, `Math.random()`, `localeCompare`, or role-gated action branch.
+- Existing tests in Section 11.1 are not weakened; new M6 tests add coverage.
+
+---
+
+## 10. Contract, Events & Keyframe Specification (v0.6)
+
+### 10.1 Additive v0.6 Contract Interfaces
+
+All additions are optional or additive; flag-off snapshots stay byte-identical.
+
+- `AgentSnapshot` optional additions: `competenceCount?: number`, `maxMastery?: number`, `openPromiseCount?: number`, `recognizedDomains?: string[]`, `maxDependenceRatio?: number`, `experimentalArtifactCount?: number`.
+- `SettlementSnapshot` optional additions: `roleDiversityCount?: number`, `dependenceConcentration?: number`.
+- `TelemetryPoint` optional additions: `recognizedRolesCount?: number`, `promiseKeptCount?: number`, `promiseBrokenCount?: number`, `promiseExpiredCount?: number`, `experimentalArtifactMassTotal?: number`.
+- `HistoricalEvent.type` additive values: `'promise' | 'promise_kept' | 'promise_broken' | 'contest' | 'cooperate' | 'artifact_transfer'`. Existing values are unchanged.
+- No new required field is added to `WorldConfig`, `AgentState`, or snapshot types without an optional guard and a default.
+
+### 10.2 Event Anti-Spam Rules
+
+- `reject` never emits a chronicle event; it updates pair-local counters and memory only (Section 3.1 item 4).
+- Failed preconditions never emit events.
+- Coalesce repeated events by `(type, sorted actorIds, rounded location, tick)`; repeated hits increment a `count` in the summary/cause instead of appending duplicates.
+- `contest` and `cooperate` emit one event per resolved interaction, not per micro-step; sub-outcomes stay in `cause`.
+- Deterministic per-tick cap `MAX_INTERACTION_EVENTS_PER_TICK = 24`: excess resolved interactions still update state/counters, but are summarized by type in one final aggregate event in pair iteration order.
+
+### 10.3 100-Year Keyframe Footprint Math
+
+Measured `6d8e6cf` baseline (M5.1, Seeds 42/303, 100 years, 101 keyframes):
+
+- Seed 42: total `172.449 MB`, max keyframe `2111.90 KB`, average shadow `18666.1 B/agent`.
+- Seed 303: total `164.177 MB`, max keyframe `2437.59 KB`, average shadow `18857.2 B/agent`.
+- The existing keyframe clone includes dead agents; no dead-agent stripping occurs at `6d8e6cf` (history.ts 62–82, 109–117).
+
+M6 worst-case incremental bytes per agent:
+
+| Field | Max entries | Approx bytes each | Max bytes |
+| --- | --- | --- | --- |
+| `competence` | 20 | 72 | 1,440 |
+| `contribution` | 12 | 120 | 1,440 |
+| `promiseReliability` | 40 | 32 | 1,280 |
+| `openPromises` | 6 | 256 | 1,536 |
+| dependence records | 6 | 48 | 288 |
+| role/misc summaries | 1 | 256 | 256 |
+| **Total** | — | — | **~6,240 B ≈ 6.1 KB/agent** |
+
+With `N_total = living 50–150 + dead 150–300 = 200–450` agents:
+
+- Per-keyframe extra: `200 × 6.1 KB = 1.22 MB` to `450 × 6.1 KB = 2.75 MB`.
+- 100-keyframe extra: conservatively `122–275 MB` (assuming every keyframe holds `N_total`; realistic average is lower).
+- Projected total: `172 + 122 = 294 MB` to `172 + 275 = 447 MB`.
+- Projected max keyframe: baseline max `2.1–2.4 MB` plus extra `1.22–2.75 MB` = `3.3–5.2 MB`.
+
+M6.4 budget gate on Seeds 42/303: 100-year total JSON `<= 500 MB`, max keyframe `<= 6 MB`, and runtime `<= 45,000 ms`. If exceeded, first reduce caps in this order: `MAX_DEPENDENCE_SOURCES`, `MAX_CONTRIBUTION_DOMAINS`, `MAX_COMPETENCE_DOMAINS`. Dead-agent stripping (Section 6.6) is only a later fallback after byte-identity proof.
+
+### 10.4 Keyframe Serialization & Rewind
+
+`AnnualKeyframe` additions:
+
+- `nextPromiseSeq: number`, `nextExpArtifactSeq: number` (restored by `rewindToYear` beside `nextArtifactSeq`; history.ts 11–42, engine.ts 1033–1060).
+- `artifactMassLedger: { input: Record<string, number>; dudLost: Record<string, number>; salvaged: Record<string, number>; lost: Record<string, number> }` for experimental artifacts only.
+- Agent M6 fields deep-cloned in `cloneAgents` (history.ts 62–82): `competence`, `openPromises` (both parties), `promiseReliability`, `contribution`, dependence records, and `experimentalArtifacts`. Shadow `artifacts` remain cloned by the existing branch.
+- No `Map` or `Set` is stored in `AgentState`, `AnnualKeyframe`, or snapshots. Object keys are serialized in ASCII order; arrays use their defined order (`witnessIds` ASCII, promise deadlines `(deadlineTick, id)`).
+- Rewind byte-identity covers `getSnapshot()`, `getEvents()`, `exportStateJson()`, and the extended shadow/M6 digest. No M6 field is hidden from the keyframe.
+
+---
+
+## 11. Test Compatibility & Experiment Plan
+
+### 11.1 Existing Test Compatibility Matrix
+
+| Suite | Tests | M6 requirement |
+| --- | --- | --- |
+| `src/tests/invariants.test.ts` | 6 | Keep all Laws 1–6; flag off parity; M6 conservation checks extended to experimental artifact mass. |
+| `src/tests/milestone2.test.ts` | 5 | Keep direct 8-parameter `resolveLocalInteractions` compatibility behind flag off. |
+| `src/tests/milestone3.test.ts` | 7 | Keep barter semantics behind flag off; Test 5 still uses legacy path. |
+| `src/tests/milestone4.test.ts` | 11 | Keep marker/trespass/dispute/witness legacy paths behind flag off. |
+| `src/tests/m5-foundation.test.ts` | 8 | Keep `registerMaterial` extensibility and static purity checks. |
+| `src/tests/m5-shadow.test.ts` | 6 | Keep v0.4.1 parity pin; M6.1 adds v0.5 flag-off parity. |
+
+New M6 suites: `m6-primitives.test.ts` (schemas, transitions, conservation, JSON round-trip), `m6-competence.test.ts`, `m6-roles.test.ts`, `m6-integration.test.ts`, and `milestone6.test.ts` (experiments and 100-year gate).
+
+### 11.2 Experiment 1 — Cross-Winter IOU & Promise Lifecycle
+
+Autumn food surplus promised against spring wood. Verify deadline ordering, witness observation, voluntary vs involuntary class, cleanup, and rewind. Falsifiable checks: promises appear only with bounded count, resolve deterministically, and dead parties expire without post-mortem credit.
+
+### 11.3 Experiment 2 — Defector Injection & Breach Penalty Sweep
+
+Inject defectors and sweep voluntary penalty `-0.5×trustAtStake` and involuntary multiplier `0.2/0.35/0.5`. Verify trust/reliability divergence, no global broadcast, and no breach-exploit loop.
+
+### 11.4 Experiment 3 — Specialist Removal & Dependence Recovery
+
+Remove a recognized specialist by death and by ostracism. Verify recognition vanishes immediately, dependence edges sever, no successor search occurs, and dependents substitute or suffer shortfall.
+
+### 11.5 Experiment 4 — Synthetic Clay Transfer ON/OFF
+
+Register `clay` with `registerMaterial`; compare transfer OFF vs ON. Verify competence/role domains appear with zero enum edits, no property determinism, and transfer cap `<25%` of practiced gain.
+
+### 11.6 Experiment 5 — Sensitivity & Anti-Bias Suite
+
+Sweep `MAX_PROPOSALS_PER_TICK` 1↔2, cooldown 10/20/40, `MIN_GAIN` 0.18/0.25, deference weights, promise caps, and role thresholds across Seeds 42/303 and abundant/scarce profiles. Include newcomer/challenger and low-curiosity specialist cases.
+
+### 11.7 Experiment 6 — Third-Party Mediation & Proto-Commons
+
+Verify arbitration emerges only from nearby trusted proposers via `contest → offer → accept → transfer`, and cache-access commons dissolve when `untilTick` expires or contribution stops.
+
+### 11.8 Experiment 7 (+1) — Runtime, Static Purity & Determinism Gate
+
+`milestone6.test.ts` asserts: 100-year total `<= 500 MB`, max keyframe `<= 6 MB`, runtime `<= 45,000 ms`, conservation `|delta| < 1e-6`, byte-identical rewind, no `Math.random`, no `localeCompare`, no `roles.ts` import under agents/interactions, no `Map`/`Set` in serialized state, no transfer/wear/salvage of `shadow_*`, and flag-off parity.
+
+---
+
+## 12. Open Decisions, Risks & Rejected Alternatives
+
+### 12.1 Open Decisions (8)
+
+1. **Trust model.** Adopt scalar `agent.trust` as canonical plus bounded `promiseReliability: Record<string, { kept; broken }>` capped at 40 with mirrored eviction and dead-peer cleanup. Preserves existing formulas and parity; adds modest keyframe bytes.
+2. **Promise cap & breach penalties.** Adopt `MAX_OPEN_PROMISES_PER_AGENT = 6` (both parties counted), voluntary penalty `-0.5×trustAtStake`, involuntary multiplier `0.35`, and voluntary hunger `< 65`. Avoids strategic starvation; align with legacy steal gate.
+3. **`MAX_TRUST_PEERS = 40`.** Adopt unchanged. Zero regression; all peer-keyed maps mirror the same eviction.
+4. **`AgentSkillsSnapshot` projection in v0.6.** Adopt: keep read-only projection through v0.6, seed legacy domains 1:1 from `SKILL_KEYS`, remove in v0.7. Keeps UI and tests stable.
+5. **Single-tick vs multi-tick proposals.** Choose single-tick atomic accept/reject/transfer; deferred obligations only via `PromiseRecord`. Avoids queued proposal state and simplifies rewind; trade-off is no multi-tick negotiation outside promises.
+6. **Third-party mediation primitive vs shortcut.** Choose composition (`contest → third-party offer → accept → transfer`), no new primitive. Keeps 10 primitives and no role-gated mediator; trade-off is more scheduler steps.
+7. **Competence transfer learning.** Adopt default OFF for v0.6.0; enable only after Experiment 4/11.5 proves adaptive value. Avoids homogenizing specialization; formula is specified consistently with `(1 - mastery2)`.
+8. **Keyframe/dead-agent stripping policy.** Choose measure first, keep full keyframes through M6.3; allow stripping only after Section 10.3 budget and rewind byte-identity proof. Corrects false M5-4 claim; avoids replay loss.
+
+### 12.2 Risk Register
+
+| Risk | Severity | Mitigation | Early signal |
+| --- | --- | --- | --- |
+| Shadow `shadow_*` mirror transferred/worn/salvaged, minting phantom mass | Critical | Read-only shadow ids; separate `exp_artifact_*`, cap 3, ledger; static test forbids shadow payload | Artifact mass conservation mismatch; shadow id moved |
+| Verified knowledge overwritten by unverified taught copy | High | `reportedByAgentId`; verified-preserving merge; direct-reporter rule | Verified count drops; confidence anomaly |
+| Layer 4 feedback into decisions | High | Deference reads evaluator-local Layer 2 state only; static import check | `roles.ts` imported by agents/interactions |
+| `Map` serialization loses state | High | No `Map`/`Set` in serialized state; JSON round-trip tests | `{}` in keyframe or digest mismatch |
+| Radius mismatch (2 vs 4) | High | `INTERACTION_RADIUS=2`, `WITNESS_RADIUS=4`; update A1/P1/7.1 | Pair count/runtime jump |
+| Conservation race or rounding loss | High | Execution-time capacity check, abort/`involuntary`, ASCII remainder, clamps | `|delta| >= 1e-6` or negative stock |
+| Deference Matthew effect / offer spam | Medium | Local decay, cap 0.15, `MIN_GAIN=0.18`, sensitivity sweep | Inequality/offer/reject drift |
+| Keyframe growth past budget | Medium | Section 10.3 gate; cap reduction order; only proven stripping | Total >500 MB or max >6 MB |
+| Runtime regression past 45 s | Medium | Pair cap, proposal budget, seasonal recomputation | 100-year Seed 42/303 timing |
+
+### 12.3 Rejected Alternatives
+
+1. **Transfer/wear/salvage `shadow_*` tool mirrors.** Rejected: breaks 1:1 tool alignment, mints mass, and collides with the experimental artifact cap. Use separate `exp_artifact_*`.
+2. **One shared artifact array/cap for shadows and experiments.** Rejected: shadows would consume experimental slots and ledger accounting would double-count. Separate arrays and `artifactMassLedger`.
+3. **Store contribution/dependence as `Map` inside `AgentState`.** Rejected: `JSON.stringify(Map)` yields `{}` and breaks keyframes, export, and rewind. Use sorted `Record`/arrays.
+4. **Let `scoreOffer` read Layer 4 role snapshots or import `roles.ts`.** Rejected: violates zero-role-gated logic and creates feedback. Deference reads evaluator-local Layer 2 state only.
+5. **Keep `scoreOffer > 0.05`.** Rejected: actual legacy call uses `0.18`; 0.05 invites offer spam and distorts medium trade counts. Use `MIN_GAIN = 0.18`.
+6. **Strip dead-agent cognition by default now.** Rejected: `6d8e6cf` clones all agents; no proof yet. Measure first; strip only after byte-identity proof.
+7. **Add a separate mediation primitive or full multi-axis trust tuple.** Rejected: composition over 10 primitives and scalar trust plus reliability side-channel preserve simplicity, parity, and small keyframes.
+8. **Use `sourceAgentId` alone for teacher provenance.** Rejected: it holds the original inventor at depth ≥2. Add `reportedByAgentId`.
