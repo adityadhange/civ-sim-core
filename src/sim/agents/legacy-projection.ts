@@ -8,43 +8,36 @@
 import { KNOWLEDGE_MIN_STRENGTH } from './knowledge.js';
 import type { AgentState } from './agent.js';
 
-/** Export pure projectLegacyDiscoveries(agent): string[].
- * - Returns [] immediately when !agent.alive (strict Law 5).
- * - Maps only living carrier's independentlyVerified === true && valence > 0 &&
- *   strength >= KNOWLEDGE_MIN_STRENGTH entries.
- * - Deduplicated, ASCII-sorted string[]. */
-
 export function projectLegacyDiscoveries(
   agent: Pick<AgentState, 'alive' | 'knowledge'>
 ): string[] {
-  if (!agent.alive) return []; // Strict Law 5: instant disappearance on death.
+  if (!agent.alive) return [];
 
-  const legacyTypes: string[] = [];
   const knowledge = agent.knowledge;
-  if (!knowledge) return legacyTypes;
+  if (!knowledge || knowledge.length === 0) return [];
 
-  for (let i = 0; i < knowledge.length; i++) {
-    const entry = knowledge[i];
-    if (entry.independentlyVerified && entry.valence > 0 && entry.strength >= KNOWLEDGE_MIN_STRENGTH) {
-      // action === 'gather' && context.biomeClass === 'wet_lowland' → 'river_foraging'
-      if (entry.action === 'gather' && entry.context.biomeClass === 'wet_lowland') {
-        legacyTypes.push('river_foraging');
-      }
-      // action === 'store' → 'winter_caching'
-      if (entry.action === 'store') {
-        legacyTypes.push('winter_caching');
-      }
-      // action === 'traverse' && context.biomeClass === 'coast' → 'coastal_scouting'
-      if (entry.action === 'traverse' && entry.context.biomeClass === 'coast') {
-        legacyTypes.push('coastal_scouting');
-      }
-      // action === 'tend' → 'agriculture_tend'
-      if (entry.action === 'tend') {
-        legacyTypes.push('agriculture_tend');
-      }
+  const set = new Set<string>();
+  for (const entry of knowledge) {
+    if (
+      !entry.independentlyVerified ||
+      entry.valence <= 0 ||
+      entry.strength < KNOWLEDGE_MIN_STRENGTH
+    ) {
+      continue;
+    }
+    if (entry.action === 'gather' && entry.context.biomeClass === 'wet_lowland') {
+      set.add('river_foraging');
+    }
+    if (entry.action === 'store') {
+      set.add('winter_caching');
+    }
+    if (entry.action === 'traverse' && entry.context.biomeClass === 'coast') {
+      set.add('coastal_scouting');
+    }
+    if (entry.action === 'tend') {
+      set.add('agriculture_tend');
     }
   }
 
-  // Deduplicated, ASCII-sorted return.
-  return legacyTypes.sort();
+  return Array.from(set).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }

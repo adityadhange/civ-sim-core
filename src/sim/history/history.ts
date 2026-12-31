@@ -9,23 +9,22 @@ import type {
   SettlementSnapshot,
   TelemetryPoint,
 } from '../contract.js';
-import type { ArtifactState } from '../world/materials.js';
-import type { WorldState } from '../world/world.js';
 
 export interface AnnualKeyframe {
   year: number;
   tick: number;
   prngState: number;
   nextAgentSeq: number;
-  nextEventSeq: number;
   nextMemorySeq: number;
+  nextEventSeq: number;
+  nextSettlementSeq: number;
   nextToolSeq: number;
   nextArtifactSeq: number;
-  deathsStarvation: number;
-  deathsAge: number;
   birthsCount: number;
-  sharesCount: number;
-  barterTradesCount: number;
+  deathsCount: number;
+  starvationDeaths: number;
+  disputesCount: number;
+  ostracismsCount: number;
   theftsCount: number;
   toolsCrafted: number;
   toolsBroken: number;
@@ -34,45 +33,39 @@ export interface AnnualKeyframe {
   experimentAttempts: number;
   experimentDuds: number;
   artifactMassLedger: ArtifactMassLedger;
+  teachingCount: number;
+  warningCount: number;
+  observationCount: number;
+  verificationMatches: number;
+  verificationMismatches: number;
+  variantCount: number;
   agricultureEventsCount: number;
   knowledgeLossesCount: number;
   mediatedDisputesCount: number;
-  retaliationsCount: number;
-  trespassEventsCount: number;
   mediumTradesCount: number;
-  mediumUsageCounts: { food: number; wood: number; stone: number };
-  settlements: SettlementSnapshot[];
-  nextSettlementSeq: number;
   previousActiveSkills: string[];
-  world: WorldState;
+  mediumUsageCounts: Record<string, number>;
+  settlements: SettlementSnapshot[];
+  eventsCountAtYear: number;
+  telemetryCountAtYear: number;
   agents: AgentState[];
-  eventsLength: number;
-  telemetryLength: number;
 }
 
-export function cloneWorldState(world: WorldState): WorldState {
-  return {
-    width: world.width,
-    height: world.height,
-    tiles: world.tiles.map((t) => ({ ...t })),
-    ledger: { ...world.ledger },
-    activeCatalyst: world.activeCatalyst ? { ...world.activeCatalyst } : null,
-  };
+function cloneRecordNumbers(
+  src: Record<string, number> | undefined
+): Record<string, number> | undefined {
+  if (!src) return undefined;
+  const out: Record<string, number> = {};
+  for (const key of Object.keys(src).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+    out[key] = src[key]!;
+  }
+  return out;
 }
 
-function cloneArtifact(artifact: ArtifactState): ArtifactState {
-  return {
-    ...artifact,
-    inputMassBreakdown: { ...artifact.inputMassBreakdown },
-    properties: { ...artifact.properties },
-  };
-}
-
-export function cloneAgents(agents: AgentState[]): AgentState[] {
+export function cloneAgents(agents: readonly AgentState[]): AgentState[] {
   return agents.map((a) => ({
     ...a,
     parentIds: [...a.parentIds],
-    tools: a.tools.map((t) => ({ ...t })),
     trust: { ...a.trust },
     traits: { ...a.traits },
     skills: { ...a.skills },
@@ -82,33 +75,46 @@ export function cloneAgents(agents: AgentState[]): AgentState[] {
     memories: a.memories.map((m) => ({ ...m })),
     goodLiquidity: { ...a.goodLiquidity },
     plotHarvestStreak: a.plotHarvestStreak ? { ...a.plotHarvestStreak } : null,
-    knowledge: a.knowledge
-      ? a.knowledge.map((entry) => cloneKnowledgeEntry(entry))
+    knowledge: a.knowledge ? a.knowledge.map(cloneKnowledgeEntry) : [],
+    peerHints: a.peerHints ? a.peerHints.map((h) => ({ ...h })) : [],
+    artifacts: a.artifacts
+      ? a.artifacts.map((art) => ({
+          ...art,
+          inputMassBreakdown: { ...art.inputMassBreakdown },
+          properties: { ...art.properties },
+        }))
       : [],
-    peerHints: a.peerHints ? a.peerHints.map((hint) => ({ ...hint })) : [],
-    artifacts: a.artifacts ? a.artifacts.map((art) => cloneArtifact(art)) : [],
+    teachCooldowns: cloneRecordNumbers(a.teachCooldowns),
+    warnCooldowns: cloneRecordNumbers(a.warnCooldowns),
   }));
 }
 
-export function cloneSettlements(
+function cloneSettlements(
   settlements: readonly SettlementSnapshot[]
 ): SettlementSnapshot[] {
-  return settlements.map((s) => ({ ...s, memberIds: [...s.memberIds] }));
+  return settlements.map((s) => ({
+    ...s,
+    memberIds: [...s.memberIds],
+    resourceTotals: { ...s.resourceTotals },
+    primaryRoles: [...s.primaryRoles],
+  }));
 }
 
 export class HistoryLedger {
-  public events: HistoricalEvent[] = [];
-  public telemetry: TelemetryPoint[] = [];
-  public keyframes: Map<number, AnnualKeyframe> = new Map();
-  public nextEventSeq = 1;
+  public readonly events: HistoricalEvent[] = [];
+  public readonly telemetry: TelemetryPoint[] = [];
+  public readonly keyframes = new Map<number, AnnualKeyframe>();
+  private readonly maxEvents: number;
 
-  public recordEvent(event: Omit<HistoricalEvent, 'id'>): HistoricalEvent {
-    const full: HistoricalEvent = {
-      ...event,
-      id: `evt_${this.nextEventSeq++}`,
-    };
-    this.events.push(full);
-    return full;
+  public constructor(maxEvents = 1200) {
+    this.maxEvents = maxEvents;
+  }
+
+  public recordEvent(event: HistoricalEvent): void {
+    this.events.push(event);
+    if (this.events.length > this.maxEvents) {
+      this.events.splice(0, this.events.length - this.maxEvents);
+    }
   }
 
   public recordTelemetry(point: TelemetryPoint): void {
@@ -122,12 +128,25 @@ export class HistoryLedger {
       previousActiveSkills: [...frame.previousActiveSkills],
       mediumUsageCounts: { ...frame.mediumUsageCounts },
       settlements: cloneSettlements(frame.settlements),
-      world: cloneWorldState(frame.world),
       agents: cloneAgents(frame.agents),
     });
   }
 
-  public getAvailableKeyframeYears(): number[] {
-    return Array.from(this.keyframes.keys()).sort((a, b) => a - b);
+  public getKeyframe(year: number): AnnualKeyframe | undefined {
+    return this.keyframes.get(year);
+  }
+
+  public truncateTo(eventsCount: number, telemetryCount: number): void {
+    this.events.length = Math.max(0, Math.min(eventsCount, this.events.length));
+    this.telemetry.length = Math.max(
+      0,
+      Math.min(telemetryCount, this.telemetry.length)
+    );
+  }
+
+  public clear(): void {
+    this.events.length = 0;
+    this.telemetry.length = 0;
+    this.keyframes.clear();
   }
 }
