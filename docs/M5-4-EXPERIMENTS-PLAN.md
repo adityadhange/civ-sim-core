@@ -2,8 +2,9 @@
 
 - **Target Repository:** `adityadhange/civ-sim-core`
 - **Branch:** `docs/m5-4-experiments`
-- **Baseline `main` SHA:** `195b90c` (M5.0 merged + locked M5 RFC decisions, `v0.4.1`)
-- **Unmerged Branch Inspected Read-Only:** `origin/feat/m5-1-shadow` (`ab3fe73`)
+- **Baseline `main` SHA:** `6d8e6cf` (M5.1 shadow integration merged via PR #2; M5.0 + locked M5 RFC decisions + `v0.4.1`)
+- **Cross-Check Read-Only:** `origin/main` at `6d8e6cf` — PR #2 (`feat/m5-1-shadow`, head `c739aab` after `ab3fe73`) is MERGED and `feat/m5-1-shadow` deleted; `docs/rfc-m5` and `feat/m5-0-foundation` also merged. M5.2 and M5.3 remain pending on `main`.
+- **Originally Branched From:** `195b90c` (M5.0 merged + locked M5 RFC decisions, `v0.4.1`)
 - **Pending Upstream Stages:** M5.2 (experimentation loop, `artifactMassLedger`, `experimentalLearning` flag) and M5.3 (provenance teaching, observation, verification, variant refinement, legacy discovery retirement behind `M5_PROJECTION`)
 - **Status:** Specification only (zero code, test, or bundle modifications in this branch)
 
@@ -19,9 +20,9 @@ This document defines the scientific verification suite (`src/tests/milestone5.t
 | Stage / Ref | Status at `195b90c` | Key Symbols / Files | Dependency for M5.4 |
 | --- | --- | --- | --- |
 | **M5.0** (`main` `195b90c`) | Merged | [src/sim/agents/knowledge.ts](../src/sim/agents/knowledge.ts), [src/sim/world/materials.ts](../src/sim/world/materials.ts), [src/tests/m5-foundation.test.ts](../src/tests/m5-foundation.test.ts) | Provides pure `KnowledgeEntry`, `MAX_KNOWLEDGE_ENTRIES = 24`, `MAX_PEER_HINTS = 12`, Welford `RunningOutcomeStats`, `DEFAULT_MATERIAL_REGISTRY`, `combineMaterialsToArtifact`, `applyArtifactWear`, `registerMaterial`. |
-| **M5.1** (`origin/feat/m5-1-shadow` `ab3fe73`) | Unmerged (read-only) | `src/sim/agents/m5-bridge.ts`, `src/tests/m5-shadow.test.ts`, `getShadowLivingMethodKeys()`, `getShadowStateDigest()`, `getKeyframeStats()` | Plumbs `knowledge`, `peerHints`, `artifacts` onto `AgentState` and `cloneAgents` in `history.ts`, strips dead-agent ephemeral cognition at keyframe save, and adds keyframe size telemetry. |
-| **M5.2** (pending) | Not yet on remote | `stepExperiments` (planned), `artifactMassLedger` (planned), `experimentalLearning` flag (planned), `legacyToolFromArtifact` adapter | Required before Experiments 1, 2, 5, 7, and 8 can execute against `SimulationEngine` with `experimentalLearning: true`. |
-| **M5.3** (pending) | Not yet on remote | Provenance teaching, passive observation, verification/debunking, variant refinement, `projectLegacyDiscoveries` (`M5_PROJECTION`) | Required before Experiments 3 (strict Law 5 on living `methodKey`s) and 4 (multi-generational `transmissionDepth`, verification, and refinement chains) run end-to-end. |
+| **M5.1** (`origin/feat/m5-1-shadow` `ab3fe73`) | Merged via PR #2 (`main` `6d8e6cf`, including refactor `c739aab`) | `src/sim/agents/m5-bridge.ts`, `src/tests/m5-shadow.test.ts`, `getShadowLivingMethodKeys()`, `getShadowStateDigest()`, `getKeyframeStats()` | Plumbs `knowledge`, `peerHints`, `artifacts` onto `AgentState` and `cloneAgents` in `history.ts` — `cloneAgents()` deep-clones knowledge, peerHints, and artifacts for ALL agents unconditionally (no dead-agent stripping), alongside `nextArtifactSeq` and `getKeyframeStats()`. Adds keyframe size telemetry. |
+| **M5.2** (pending) | Not yet on remote | `stepExperiments` (tentative name until M5.2 lands), `artifactMassLedger` (pending M5.2 design), `experimentalLearning` flag (pending M5.2 design), `legacyToolFromArtifact` adapter (tentative name until M5.2 lands), `exp_artifact_*` separation from `shadow_*` (pending M5.2 design) | Required before Experiments 1, 2, 5, 7, and 8 can execute against `SimulationEngine` with `experimentalLearning: true`. |
+| **M5.3** (pending) | Not yet on remote | Provenance teaching, passive observation, verification/debunking, variant refinement, `projectLegacyDiscoveries` (`M5_PROJECTION`), and `reportedByAgentId` (M5.3 dependency for direct-teacher debunking, distinct from `sourceAgentId`) | Required before Experiments 3 (strict Law 5 on living `methodKey`s) and 4 (multi-generational `transmissionDepth`, verification, and refinement chains) run end-to-end. |
 | **M5.4** (this plan) | Target deliverable | `src/tests/milestone5.test.ts`, `src/sim/contract.ts` (v0.5 additive), `docs/ASSUMPTIONS.md`, `dist/v0.5/` | Owns the 7+1 experiment suite, `v0.4.1` vs `v0.5` empirical comparison, `experimentalLearning` default flip decision, v0.5 contract/telemetry additions, and `dist/v0.5/` packaging. |
 
 ### 1.3 Locked M5 Architectural Decisions Honored
@@ -30,7 +31,7 @@ This document defines the scientific verification suite (`src/tests/milestone5.t
 3. **Unified `KnowledgeEntry[]` Table:** Signed outcome statistics (`meanDelta`, `successCount`, `failureCount`, `valence`, `failureClass`) with O(1) Welford running summary (`count`, `meanDelta`, `m2`, `minDelta`, `maxDelta`) inside `MAX_KNOWLEDGE_ENTRIES = 24`, separate from `MAX_MEMORY_ENTRIES = 30`.
 4. **Hybrid Experimentation Gate:** Routine experiments require `foodSecure`; a bounded low-rate desperation probe (`hunger >= 70`, smaller input stakes) allows scarcity-driven adaptation.
 5. **Starting Raw Materials:** Strictly existing `food`, `wood`, `stone` mapped to normalized `[0, 1]` property vectors (`DEFAULT_MATERIAL_REGISTRY`), extensible via `registerMaterial` without enums or switch statements.
-6. **Full Annual Keyframes:** Retained through `v0.5` using compact deterministic keys, O(1) Welford summaries, and dead-agent cognition stripping at keyframe save (`origin/feat/m5-1-shadow` `ab3fe73`).
+6. **Full Annual Keyframes:** Retained through `v0.5` using compact deterministic keys, O(1) Welford summaries, and bounded per-agent cognitive caps (`MAX_KNOWLEDGE_ENTRIES = 24`, `MAX_PEER_HINTS = 12`, `MAX_TOOLS_PER_AGENT = 3`) with O(1) Welford stats; dead-agent cognition stripping is left as an optional future optimization if `getKeyframeStats()` indicates excessive 100-year keyframe growth.
 
 ### 1.4 Explicit Non-Goals
 - No scripted historical outcomes, threshold unlocks, or forced discovery assertions (no asserting that a specific `methodKey` *must* be invented on a given seed).
@@ -102,12 +103,12 @@ Prefer existing engine constructors and hooks (`getInternalAgents()`, `getIntern
 
 ### Experiment 1 — Isolated Inhabitants
 - **Research Question:** Without peers to imitate or teach, do isolated inhabitants independently invent `self_experiment` methods, avoid confident failures during cooldown, and separate useful from harmful methods?
-- **Hypothesis & Null:** *H1:* Isolated agents accumulate `self_experiment` entries with both positive and negative valences and respect `FAILURE_COOLDOWN_TICKS = 180` on high-confidence failures. *H0:* Agents fail to experiment or retry failed methods inside cooldown.
+- **Hypothesis & Null:** *H1:* Isolated agents accumulate `self_experiment` entries with both positive and negative valences and net-negative (`valence <= 0`) consecutive failures respect the risk-adjusted cooldown window (`FAILURE_COOLDOWN_TICKS - Math.round(riskTolerance * 60)`, i.e., 120–180 ticks). *H0:* Agents fail to experiment or retry failed methods inside cooldown.
 - **Controlled Variables:** `width: 48`, `height: 32`, `ticksPerSeason: 90`, `experimentalLearning: true`, zero peer contact.
 - **Independent Variable / Arms:** Isolated mode (`initialFounders: 1` per seed, or `disableInteractions: true`) vs baseline social cohort (`initialFounders: 12`) on matched seeds.
 - **Replicates & Horizon:** `TEN_SEEDS` (10 seeds) × 10 years (`3,600` ticks).
 - **Step-by-Step Protocol:** Initialize `SimulationEngine` per seed with `initialFounders: 1`; step `3,600` ticks; inspect `agent.knowledge` and `agent.memories` at Years 2, 5, and 10.
-- **Measured Observables:** `self_experiment` `methodKey` count, failed-experiment count (`failureCount > 0`), `valence` distribution, cooldown adherence (`lastTestedTick` gap `>= 180` unless context shifted), survival ticks.
+- **Measured Observables:** `self_experiment` `methodKey` count, failed-experiment count (`failureCount > 0`), `valence` distribution, cooldown adherence (`lastTestedTick` gap `>= FAILURE_COOLDOWN_TICKS - Math.round(riskTolerance * 60)` (120–180 ticks) for `valence <= 0` entries with active strength, unless context shifted), survival ticks.
 - **Tier 1 Integrity Checks:** Zero `origin === 'taught'` or `'observed_peer'` entries; `transmissionDepth === 0` for all entries; `knowledge.length <= 24`; `|delta| < 1e-6` across all ledgers.
 - **Confounders & Traps:** Single founders cannot reproduce (`initialFounders: 1`), so horizon is capped at 10 years before old-age extinction; `worldFertility` variance affects survival duration.
 - **Est. Runtime Budget:** `~1.5s` total across 10 seeds.
@@ -119,8 +120,8 @@ Prefer existing engine constructors and hooks (`getInternalAgents()`, `getIntern
 - **Independent Variable / Arms:** Arm A (`curiosity` shifted to `[0.75, 0.95]`) vs Arm B (`curiosity` shifted to `[0.10, 0.25]`).
 - **Replicates & Horizon:** `TEN_SEEDS` (10 matched pairs = 20 runs) × 15 years (`5,400` ticks).
 - **Step-by-Step Protocol:** Create paired engines per seed; apply `shiftCohortCuriosity`; step `5,400` ticks; collect paired deltas `(Arm A - Arm B)`.
-- **Measured Observables:** Total experiment attempts, dud count, distinct living `methodKey`s, `independentlyVerified` ratio, failed entries, food/wood/stone spent on duds, median lifespan, Y10/Y15 population.
-- **Tier 1 Integrity Checks:** `highCuriosity.attempts >= lowCuriosity.attempts` in majority of matched pairs; zero `NaN`; exact mass conservation (`|delta| < 1e-6`). Do **not** assert high curiosity must survive better.
+- **Measured Observables:** Paired delta (`Arm A - Arm B`) and win/tie/loss reporting for `highCuriosity.attempts - lowCuriosity.attempts` alongside dud count, distinct living `methodKey`s, `independentlyVerified` ratio, failed entries, food/wood/stone spent on duds, median lifespan, Y10/Y15 population.
+- **Tier 1 Integrity Checks:** attempts `>= 0`; duds `<= attempts`; zero `NaN`/`Infinity`; bounded `knowledge.length <= 24`; exact mass conservation (`|delta| < 1e-6`); zero `Math.random`/DOM. Neither survival advantage nor guaranteed per-pair attempt ordering is asserted as a Tier 1 failure condition (`highCuriosity.attempts >= lowCuriosity.attempts` is an empirical Tier 2 expectation, not a hard invariant).
 - **Confounders & Traps:** PRNG stream diverges after tick 1; low-curiosity cohorts may still discover via desperation probes (`hunger >= 70`) if scarcity hits.
 - **Est. Runtime Budget:** `~4.0s` total.
 
@@ -144,7 +145,7 @@ Prefer existing engine constructors and hooks (`getInternalAgents()`, `getIntern
 - **Replicates & Horizon:** `TEN_SEEDS` × 40 years (`14,400` ticks) in default suite; Seeds `42, 303` × 60 years (`21,600` ticks) in extended sweep.
 - **Step-by-Step Protocol:** Run `SimulationEngine({ seed, experimentalLearning: true })` for 40 years; snapshot at Years 10, 20, 30, 40; inspect living agents' `knowledge`, `parentMethodKey`, `transmissionDepth`, `independentlyVerified`, and `trust`.
 - **Measured Observables:** `maxGen`, `births`, `deathsAge`, `transmissionDepth` median/max, `taught` vs `independentlyVerified` ratio, verification match vs mismatch debunking counts, `modified_variant` count, retention of founder-era `methodKey`s after all `generation === 1` agents die.
-- **Tier 1 Integrity Checks:** `maxGen >= 3` in surviving multi-gen runs; `taught`/`observed_peer` entries start `independentlyVerified: false`; trust deltas hit direct `sourceAgentId` only (never unknown ancestors); `|delta| < 1e-6`.
+- **Tier 1 Integrity Checks:** `maxGen >= 3` in surviving multi-gen runs; `taught`/`observed_peer` entries start `independentlyVerified: false`; trust deltas hit the direct reporting peer (via a separate M5.3 field such as `reportedByAgentId`, distinct from `sourceAgentId` which preserves original-inventor/ancestor lineage at `transmissionDepth >= 2`), never an unencountered distant ancestor; `|delta| < 1e-6`.
 - **Confounders & Traps:** Seeds that go extinct before Year 20 censor late-generation metrics; report survival-conditioned vs unconditional averages separately.
 - **Est. Runtime Budget:** `~10.0s` for `TEN_SEEDS` × 40y.
 
@@ -172,7 +173,7 @@ Prefer existing engine constructors and hooks (`getInternalAgents()`, `getIntern
 - **Step-by-Step Protocol:** Serialize `getSnapshot()`, `getEvents()`, `exportStateJson()`, and internal `knowledge`/`artifacts`/`artifactMassLedger` digests; compare exact strings.
 - **Measured Observables:** Exact string equality (`===`), `availableKeyframeYears`, `getKeyframeStats()` RAM footprint.
 - **Tier 1 Integrity Checks:** Zero diff on Arm A and Arm B; non-empty diff on Arm C; `Math.random` grep count `=== 0` in `src/sim/`.
-- **Confounders & Traps:** Keyframe dead-agent cognition stripping (`origin/feat/m5-1-shadow` `ab3fe73`) must never strip fields read by replay or conservation; Arm B directly proves this invariant.
+- **Confounders & Traps:** `cloneAgents()` currently clones all agents unconditionally, so no keyframe fields are stripped at save; if dead-agent cognition stripping is introduced later as a Decision 6 optimization, Arm B must verify it never strips state needed for replay or conservation.
 - **Est. Runtime Budget:** `~4.5s` total.
 
 ### Experiment 7 — Mid-Run Resource Removal / Ecological Shock
@@ -197,7 +198,7 @@ Prefer existing engine constructors and hooks (`getInternalAgents()`, `getIntern
 - **Replicates & Horizon:** Deterministic unit + micro-loop test (`100` ticks).
 - **Step-by-Step Protocol:** Register `'clay'`; run `combineMaterialsToArtifact`, `recordKnowledgeOutcome`, `shouldRetryMethod`, `transmitKnowledge`, `verifyTransmittedKnowledge`, and `applyArtifactWear`; run static source scan on `src/sim/agents/knowledge.ts`, `src/sim/world/materials.ts`, and M5.2/M5.3 modules.
 - **Measured Observables:** Distinct `methodKey`, dud `failureClass === 'waste'`, `transmissionDepth` increment, `independentlyVerified` transition, scrap + loss mass sum.
-- **Tier 1 Integrity Checks:** `|inputMass - (remainingMass + scrap + loss)| < 1e-6`; static grep confirms zero `river_foraging`, `winter_caching`, `coastal_scouting`, `agriculture_tend`, `ToolKind`, `Math.random`, or DOM imports in M5 modules.
+- **Tier 1 Integrity Checks:** Per-material-key two-state check — Intact (`!broken`): `|artifact.inputMassBreakdown[key] - inputMass[key]| < 1e-6` (empty scrap / loss); Broken (`broken === true`, `durability === 0`): `|inputMass[key] - ((scrap[key] ?? 0) + (loss[key] ?? 0))| < 1e-6`; population ledger sums `inputMassBreakdown` only over currently unbroken artifacts: `embodied === input - dudLost - salvaged - lost`, `|delta| < 1e-6`; static grep confirms zero `river_foraging`, `winter_caching`, `coastal_scouting`, `agriculture_tend`, `ToolKind`, `Math.random`, or DOM imports in M5 modules.
 - **Confounders & Traps:** Ensure test does not mutate `DEFAULT_MATERIAL_REGISTRY` (already `Object.freeze`d in `materials.ts`).
 - **Est. Runtime Budget:** `< 0.1s`.
 
@@ -282,7 +283,7 @@ Flip `DEFAULT_WORLD_CONFIG.experimentalLearning` from `false` (M5.2 safe default
 All additions are strictly additive and read-only (preserving `knownDiscoveries: string[]` per Decision 1):
 - **`AgentSnapshot` additions:** `knowledgeCount`, `activeMethodCount`, `verifiedKnowledgeCount`, `artifactCount`, plus bounded `knowledge?: KnowledgeEntrySnapshot[]` and `artifacts?: ArtifactSnapshot[]` (RFC Section 9.1).
 - **`TelemetryPoint` additions:** `activeMethodCount`, `distinctOriginCount`, `verifiedKnowledgeRatio`, `failedExperimentCount`, `transmissionEventsCount`, `variantRefinementCount`, `knowledgeLossCount`, `medianTransmissionDepth`.
-- **`HistoricalEvent.type` additions:** `'experiment' | 'transmission' | 'refinement' | 'artifact_break'`.
+- **`HistoricalEvent.type` — reconcile two options:** Option A (recommended): keep the existing `HistoricalEvent.type` union unchanged (`birth` | `death` | `discovery` | `trade` | `conflict` | `migration` | `catalyst` | `craft` | `agriculture` | `norm` | `settlement`) and rely on structured cause prefixes (`m5_experiment:`, `m5_dud:`, `m5_teach:`, `m5_observe:`, `m5_verify:`, `m5_warn:`, `m5_variant:`) — matching M5.2's `craft` + cause-prefix convention on `main` at 6d8e6cf. Option B: add additive `HistoricalEvent.type` literals (`'experiment' | 'transmission' | 'refinement' | 'artifact_break'`) in v0.5.0. The choice must be confirmed (Section 8.2 item #4) alongside the additive `AgentSnapshot` / `TelemetryPoint` fields before M5.4 bundles `dist/v0.5/`.
 
 ### 7.4 Bundle & Repository Packaging Checklist
 1. Bump `package.json` `"version"` from `"0.4.1"` to `"0.5.0"`.
@@ -315,12 +316,12 @@ All additions are strictly additive and read-only (preserving `knownDiscoveries:
 4. **Founder Extinction Censoring:** Seeds that go extinct before Year 15 contribute `0` late-generation observations; must report both unconditional and survivor-conditioned metrics.
 5. **Starvation Feedback Masking Learning:** Overly harsh winter scarcity can kill agents before `foodSecure` allows experimentation, hiding learning quality behind survival bottlenecks.
 6. **Single-Continent Confinement:** Founders spawn only on Continent A (`isWalkableBiome` blocks ocean crossing), preventing cross-continent cultural divergence in M5.
-7. **Keyframe RAM Growth at High Population:** Unbounded dead-agent cognition would inflate 100-year keyframes; mitigated by dead-agent stripping (`ab3fe73`).
+7. **Keyframe RAM Growth at High Population:** Unbounded dead-agent cognition would inflate 100-year keyframes; bounded today by per-agent cognitive caps and O(1) Welford stats, measured via `getKeyframeStats()`, with optional dead-agent cognition stripping deferred unless 100-year keyframe JSON footprint exceeds the budget.
 8. **Over-Interpreting `knownDiscoveries` Projection:** Derived legacy names only project contexts matching the 4 legacy behaviors and undercount novel property-based methods; always inspect `KnowledgeEntry[]` and `activeMethodCount` for true M5 richness.
 
 ### 8.2 Owner Sign-Off Checklist Before Executing M5.4 Release
 1. **Default Flag Decision:** Flip `DEFAULT_WORLD_CONFIG.experimentalLearning` to `true` in `v0.5.0`, or keep `false` (opt-in) for one more release?
 2. **Y10 Survival Envelope Policy:** If `experimentalLearning: true` shifts `TWENTY_SEEDS` Y10 survival outside `50%–85%`, calibrate M5 experimentation costs or keep `invariants.test.ts` Test 4 pinned to `experimentalLearning: false`?
 3. **Extended Sweep Scope:** Approve default `npm run verify` fast subset (`~30s` for `milestone5.test.ts`) + `RUN_EXTENDED_M5=1` for full 20-seed / 60-year / 100-year tables?
-4. **`v0.5` Contract Field Scope:** Confirm the exact additive fields on `AgentSnapshot`, `TelemetryPoint`, and `HistoricalEvent.type` in `src/sim/contract.ts` for `civ-sim-ui` consumption.
+4. **`v0.5` Contract Field Scope:** Confirm the exact additive fields on `AgentSnapshot`, `TelemetryPoint`, and `HistoricalEvent.type` in `src/sim/contract.ts` for `civ-sim-ui` consumption — including whether event-type extension (Option B additive literals) vs cause-prefix reuse (Option A) is selected before M5.4 bundles `dist/v0.5/`.
 5. **Bundle Pinning:** Confirm immediate tracking of `dist/v0.5/engine.js` and `dist/v0.5/contract.ts` on `main` while keeping `dist/v0.3/` and `dist/v0.4/` byte-identical.
