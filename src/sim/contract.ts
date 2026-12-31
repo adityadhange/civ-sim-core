@@ -8,6 +8,7 @@ export interface WorldConfig {
   height: number;
   initialFounders: number; // default: 12
   ticksPerSeason: number;  // default: 90 (360 ticks = 1 year)
+  experimentalLearning?: boolean;
 }
 
 export interface AgentSkillsSnapshot {
