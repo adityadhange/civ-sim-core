@@ -638,7 +638,7 @@ describe('Milestone 5.0 Pure Foundation', () => {
     );
     expect(taught.createdTick).toBe(20);
 
-    // Matching local trial verifies and yields positive trust delta.
+    // Matching local trial verifies, records evidence, and yields positive trust delta.
     const matched = verifyTransmittedKnowledge(
       taught,
       taught.expectedDelta + 0.02,
@@ -647,16 +647,32 @@ describe('Milestone 5.0 Pure Foundation', () => {
     expect(matched.verified).toBe(true);
     expect(matched.entry.independentlyVerified).toBe(true);
     expect(matched.trustDelta).toBeGreaterThan(0);
+    expect(matched.entry.observed.count).toBe(1);
+    expect(matched.entry.attemptCount).toBe(1);
+    expect(matched.entry.successCount).toBe(1);
+    expect(matched.entry.failureCount).toBe(0);
+    expect(matched.entry.consecutiveFailures).toBe(0);
+    expect(matched.entry.failureClass).toBeNull();
+    expect(matched.entry.retryAfterTick).toBe(0);
+    expect(matched.entry.valence).toBeGreaterThan(0);
+    expect(matched.entry.confidence).toBeGreaterThan(taught.confidence);
     expect(taught.independentlyVerified).toBe(false); // input untouched
+    expect(taught.observed.count).toBe(0);
 
     // Mismatching local trial yields negative trust delta and lower confidence.
-    const mismatched = verifyTransmittedKnowledge(taught, -1, 0.1);
+    const mismatched = verifyTransmittedKnowledge(taught, -1, 0.1, 500);
     expect(mismatched.verified).toBe(false);
     expect(mismatched.entry.independentlyVerified).toBe(false);
     expect(mismatched.trustDelta).toBeLessThan(0);
     expect(mismatched.entry.confidence).toBeLessThan(taught.confidence);
     expect(mismatched.entry.failureCount).toBe(1);
     expect(mismatched.entry.observed.count).toBe(1);
+    expect(mismatched.entry.failureClass).toBe('underperform');
+    expect(mismatched.entry.retryAfterTick).toBe(500 + 180);
+    // Without a tick the failure still records but keeps no new cooldown.
+    const mismatchedNoTick = verifyTransmittedKnowledge(taught, -1, 0.1);
+    expect(mismatchedNoTick.entry.failureClass).toBe('underperform');
+    expect(mismatchedNoTick.entry.retryAfterTick).toBe(0);
 
     // Bounded PRNG drift is deterministic and keeps provenance.
     const driftA = transmitKnowledge(
@@ -689,6 +705,40 @@ describe('Milestone 5.0 Pure Foundation', () => {
     ).toBe(true);
     expect(driftA.sourceAgentId).toBe('inventor_1');
 
+    // Provenance fallback: teacherId populates sourceAgentId when the teacher has none.
+    const teacherNoSource = recordKnowledgeOutcome([], {
+      action: 'combine',
+      inputSignature: WOOD_STONE_SIGNATURE,
+      context: CONTEXT,
+      expectedDelta: 0.5,
+      observedDelta: 0.48,
+      success: true,
+      tick: 15,
+    }).entry;
+    expect(teacherNoSource.sourceAgentId).toBeUndefined();
+    const taughtFromId = transmitKnowledge(
+      teacherNoSource,
+      0.8,
+      0.4,
+      16,
+      undefined,
+      0,
+      'inventor_2'
+    );
+    expect(taughtFromId.sourceAgentId).toBe('inventor_2');
+    expect(taughtFromId.independentlyVerified).toBe(false);
+    // Existing source provenance wins over the fallback teacherId.
+    const taughtWithFallback = transmitKnowledge(
+      teacher,
+      0.8,
+      0.4,
+      16,
+      undefined,
+      0,
+      'fallback_teacher'
+    );
+    expect(taughtWithFallback.sourceAgentId).toBe('inventor_1');
+
     // Variant refinement preserves parent lineage and does not add hops.
     const variant = createVariantMethod(
       teacher,
@@ -708,6 +758,16 @@ describe('Milestone 5.0 Pure Foundation', () => {
     expect(variant.observed.count).toBe(0);
     expect(variant.methodKey).not.toBe(teacher.methodKey);
     expect(variant.expectedDelta).toBe(0.6);
+
+    // Self-parenting guard: a no-op perturbation keeps the parent's lineage and
+    // never sets parentMethodKey equal to its own methodKey.
+    const noOpVariant = createVariantMethod(teacher, {}, 40);
+    expect(noOpVariant.methodKey).toBe(teacher.methodKey);
+    expect(noOpVariant.parentMethodKey).toBe('m_ancestor');
+    expect(noOpVariant.parentMethodKey).not.toBe(noOpVariant.methodKey);
+    const rootVariant = createVariantMethod(teacherNoSource, {}, 41);
+    expect(rootVariant.methodKey).toBe(teacherNoSource.methodKey);
+    expect(rootVariant.parentMethodKey).toBeUndefined();
 
     // Meta-knowledge: bounded who-knows pointers without method execution.
     const domainKey = deriveDomainKey('combine', WOOD_STONE_SIGNATURE);

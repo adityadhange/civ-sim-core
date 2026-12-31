@@ -588,7 +588,8 @@ export function transmitKnowledge(
   learnerCuriosity: number,
   tick: number,
   prng?: Pick<PRNG, 'next'>,
-  driftRadius = 0
+  driftRadius = 0,
+  teacherId?: string
 ): KnowledgeEntry {
   const safeTick = Math.trunc(finiteOr(tick, 0));
   const trust = clamp01(finiteOr(teacherTrust, 0));
@@ -649,8 +650,9 @@ export function transmitKnowledge(
     retryAfterTick: 0,
     failureClass: null,
   };
-  if (teacherEntry.sourceAgentId !== undefined) {
-    copy.sourceAgentId = teacherEntry.sourceAgentId;
+  const sourceAgentId = teacherEntry.sourceAgentId ?? teacherId;
+  if (sourceAgentId !== undefined) {
+    copy.sourceAgentId = sourceAgentId;
   }
   if (parentMethodKey !== undefined) {
     copy.parentMethodKey = parentMethodKey;
@@ -659,14 +661,18 @@ export function transmitKnowledge(
 }
 
 /**
- * Compares a learner's local result against the transmitted claim. Matching
- * verifies the entry and raises trust; mismatch updates observed data, cuts
- * confidence, and yields a negative trust delta.
+ * Compares a learner's local result against the transmitted claim and records
+ * the verification trial itself (observed stats, counts, valence, cooldown).
+ * Callers must not also call recordKnowledgeOutcome for the same trial, or the
+ * attempt will be double-counted. Matching verifies the entry and raises
+ * trust; mismatch updates observed data, cuts confidence, and yields a
+ * negative trust delta. The optional tick sets the failure retry cooldown.
  */
 export function verifyTransmittedKnowledge(
   entry: KnowledgeEntry,
   actualDelta: number,
-  matchTolerance: number
+  matchTolerance: number,
+  tick?: number
 ): VerificationResult {
   const reported = finiteOr(entry.expectedDelta, 0);
   const actual = finiteOr(actualDelta, 0);
@@ -679,6 +685,13 @@ export function verifyTransmittedKnowledge(
 
   if (matched) {
     clone.independentlyVerified = true;
+    clone.observed = updateOutcomeStats(clone.observed, actual);
+    clone.attemptCount += 1;
+    clone.successCount += 1;
+    clone.consecutiveFailures = 0;
+    clone.failureClass = null;
+    clone.retryAfterTick = 0;
+    clone.valence = computeKnowledgeValence(clone);
     clone.confidence = clamp01(clone.confidence + 0.05);
     return {
       entry: clone,
@@ -692,6 +705,13 @@ export function verifyTransmittedKnowledge(
   clone.attemptCount += 1;
   clone.failureCount += 1;
   clone.consecutiveFailures += 1;
+  clone.failureClass = clone.failureClass ?? 'underperform';
+  if (tick !== undefined && Number.isFinite(tick)) {
+    clone.retryAfterTick = Math.max(
+      clone.retryAfterTick,
+      Math.trunc(tick) + FAILURE_COOLDOWN_TICKS
+    );
+  }
   clone.confidence = clamp01(clone.confidence * 0.6);
   clone.valence = computeKnowledgeValence(clone);
   return {
@@ -756,7 +776,6 @@ export function createVariantMethod(
     confidence: clamp01(parentEntry.confidence * 0.5),
     strength: 0.7,
     origin: 'modified_variant',
-    parentMethodKey: parentEntry.methodKey,
     transmissionDepth: parentEntry.transmissionDepth,
     independentlyVerified: false,
     createdTick: safeTick,
@@ -765,6 +784,11 @@ export function createVariantMethod(
     retryAfterTick: 0,
     failureClass: null,
   };
+  if (methodKey !== parentEntry.methodKey) {
+    variant.parentMethodKey = parentEntry.methodKey;
+  } else if (parentEntry.parentMethodKey !== undefined) {
+    variant.parentMethodKey = parentEntry.parentMethodKey;
+  }
   if (parentEntry.sourceAgentId !== undefined) {
     variant.sourceAgentId = parentEntry.sourceAgentId;
   }
