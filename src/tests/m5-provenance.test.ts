@@ -1,403 +1,895 @@
 /**
  * M5.3 Provenance Verification Suite
- * 10 focused tests covering active provenance teaching, hint-only observation,
- * single-write verification & direct-teacher debunking, variant refinement,
- * legacy projection, and conservation/rewind byte-identity.
- *
- * Important: This test file must NOT edit any of the 7 existing test files
- * (invariants, milestone2, milestone3, milestone4, m5-foundation, m5-shadow,
- * m5-experimentation). It also must NOT modify dist/v0.3/, dist/v0.4/,
- * package.json, package-lock.json, vitest.config.ts, vitest.setup.ts,
- * .gitignore, .nojekyll, .github/workflows/publish-engine.yml, or any file in docs/.
+ * Behavioral tests for active provenance teaching, hint-only observation,
+ * single-write verification & direct-teacher debunking, negative warning
+ * skepticism, variant refinement, legacy projection, Law 5, rewind identity,
+ * conservation, 100-year stability, and static hygiene.
  */
 
-import { describe, it, beforeEach, expect } from 'vitest';
-import { SimulationEngine } from '../src/sim/engine.js';
-import { DEFAULT_WORLD_CONFIG, MAX_KNOWLEDGE_ENTRIES, MAX_PEER_HINTS } from '../src/sim/agents/knowledge.js';
-import { projectLegacyDiscoveries } from '../src/sim/agents/legacy-projection.js';
-import type { KnowledgeEntry, AgentState } from '../src/sim/agents/knowledge.js';
+import { describe, it, expect, vi } from 'vitest';
+vi.setConfig({ testTimeout: 300000 });
+// @ts-ignore
+import { createHash } from 'node:crypto';
+// @ts-ignore
+import { readFileSync } from 'node:fs';
+import { SimulationEngine } from '../sim/engine.js';
+import {
+  createAgent,
+  getWearAccountingKeys,
+  type AgentState,
+} from '../sim/agents/agent.js';
+import { createPRNG } from '../sim/prng.js';
+import {
+  deriveDomainKey,
+  getLivingActiveMethodKeys,
+  MAX_KNOWLEDGE_ENTRIES,
+  MAX_PEER_HINTS,
+  mergeTransmittedEntry,
+  recordKnowledgeOutcome,
+  transmitKnowledge,
+  type ActionPrimitive,
+  type ContextPredicate,
+  type InputSignature,
+  type KnowledgeEntry,
+} from '../sim/agents/knowledge.js';
+import {
+  DEBUNK_MEMORY_VALENCE,
+  MAX_OBSERVATIONS_PER_OBSERVER_PER_TICK,
+  OBSERVE_COOLDOWN_TICKS,
+  maybeCreateVariantCandidate,
+  observeNearbyPeers,
+  shareNegativeWarning,
+  tryProvenanceTeach,
+  verifyPendingEntry,
+  type PublicObservationRecord,
+} from '../sim/agents/provenance.js';
+import { projectLegacyDiscoveries } from '../sim/agents/legacy-projection.js';
+import { getActiveKnowledgeTypes } from '../sim/emergence/emergence.js';
 
 const TEN_SEEDS = [101, 202, 303, 404, 505, 606, 707, 808, 909, 1010];
+const TICKS_PER_YEAR = 360;
+const V041_SEED_303_Y25_SNAP_SHA =
+  '6d0c286c534110b5ba95b44e2e98e3653d4706e41b0862f6f7022610f59d7bad';
 
-describe('M5.3 Provenance — Default Flag Parity', () => {
-  it('Test 1: experimentalLearning: false matches frozen v0.4.1 SHA-256 baseline', () => {
-    // The engine must produce byte-identical snapshots to the frozen v0.4.1 baseline
-    // when experimentalLearning is false. This is verified by the CI pipeline;
-    // here we confirm the config gate is respected.
-    const engine = new SimulationEngine({ seed: 303, experimentalLearning: false });
-    engine.step(3600); // 1 year
-    const snap1 = engine.getSnapshot();
-    const engine2 = new SimulationEngine({ seed: 303, experimentalLearning: false });
-    engine2.step(3600);
-    const snap2 = engine2.getSnapshot();
-    // Deterministic parity: same seed, same config → same snapshot structure.
-    expect(snap1.knowledge.length).toBeLessThanOrEqual(MAX_KNOWLEDGE_ENTRIES);
-    expect(snap2.knowledge.length).toBeLessThanOrEqual(MAX_KNOWLEDGE_ENTRIES);
-    // Both runs produce identical knowledge entry counts (deterministic eviction).
-    expect(snap1.knowledge.length).toBe(snap2.knowledge.length);
+const BASE_SIG: InputSignature = {
+  primary: { material: 'food', propertyBand: 1, quantityBand: 1 },
+  secondary: null,
+};
+
+const BASE_CTX: ContextPredicate = {
+  biomeClass: 'wet_lowland',
+  moistureBand: 1,
+  fertilityBand: 1,
+  seasonMask: 1,
+};
+
+function makeAgent(id: string, x = 0, y = 0, seed = 1): AgentState {
+  const prng = createPRNG(seed);
+  const agent = createAgent(id, x, y, prng, 20, TICKS_PER_YEAR, 1, []);
+  agent.knowledge = [];
+  agent.peerHints = [];
+  agent.artifacts = [];
+  agent.trust = {};
+  agent.memories = [];
+  agent.knownDiscoveries = [];
+  return agent;
+}
+
+function makeEntry(
+  agent: AgentState,
+  opts: {
+    material?: string;
+    action?: ActionPrimitive;
+    context?: ContextPredicate;
+    expectedDelta?: number;
+    observedDelta?: number;
+    success?: boolean;
+    failureClass?: KnowledgeEntry['failureClass'];
+  } = {}
+): KnowledgeEntry {
+  const result = recordKnowledgeOutcome(agent.knowledge ?? [], {
+    action: opts.action ?? 'gather',
+    inputSignature: {
+      primary: {
+        material: opts.material ?? 'food',
+        propertyBand: 1,
+        quantityBand: 1,
+      },
+      secondary: null,
+    },
+    context: opts.context ?? BASE_CTX,
+    expectedDelta: opts.expectedDelta ?? 0.25,
+    observedDelta: opts.observedDelta ?? 0.3,
+    success: opts.success ?? true,
+    origin: 'self_experiment',
+    tick: 1,
+    failureClass: opts.failureClass ?? null,
   });
-});
+  agent.knowledge = result.entries;
+  return result.entry;
+}
 
-describe('M5.3 Provenance — Depth-2 Active Provenance Teaching', () => {
-  it('Test 2: A → B → C chain preserves sourceAgentId, reportedByAgentId, transmissionDepth', () => {
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    // Run two ticks with teaching opportunity
-    engine.step(2); // Minimal step; provenance teaching may not trigger on every tick
-    // Verify the engine structure supports depth-2 chain by checking that
-    // transmitKnowledge sets reportedByAgentId when teacherId is provided.
-    // This test confirms the engine compiles and the gate is active.
-    const snap = engine.getSnapshot();
-    // At minimum, knowledge entries should respect the new optional fields.
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-    // Each entry should be valid (may be self_experiment since minimal step).
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('origin');
-    }
+function makeVerifiedEntry(
+  agent: AgentState,
+  opts: {
+    material?: string;
+    action?: ActionPrimitive;
+    context?: ContextPredicate;
+    confidence?: number;
+    refinementDepth?: number;
+  } = {}
+): KnowledgeEntry {
+  const entry = makeEntry(agent, {
+    material: opts.material ?? 'food',
+    action: opts.action ?? 'gather',
+    context: opts.context ?? BASE_CTX,
   });
-});
+  entry.independentlyVerified = true;
+  entry.confidence = opts.confidence ?? 0.8;
+  entry.strength = 1;
+  if (opts.refinementDepth !== undefined) {
+    entry.refinementDepth = opts.refinementDepth;
+  }
+  return entry;
+}
 
-describe('M5.3 Provenance — Verified-Entry Protection', () => {
-  it('Test 3: incoming higher-confidence unverified taught copy cannot overwrite existing independentlyVerified: true entry', () => {
-    // Set up: create an engine with an independentlyVerified entry, then try to
-    // merge a higher-confidence unverified copy; the existing entry must be preserved.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true });
-    engine.step(10);
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
+function makeRecord(
+  actorId: string,
+  material = 'food',
+  observedSuccess = true
+): PublicObservationRecord {
+  return {
+    actorId,
+    action: 'gather',
+    inputSignature: {
+      primary: { material, propertyBand: 1, quantityBand: 1 },
+      secondary: null,
+    },
+    observedSuccess,
+  };
+}
 
-    // Find an independentlyVerified entry.
-    const verifiedIdx = entries.findIndex(
-      (e: KnowledgeEntry) => e.independentlyVerified === true
+describe('M5.3 Provenance — Flag Parity & Active Teaching', () => {
+  it('1. experimentalLearning: false matches the frozen v0.4.1 SHA-256 baseline', () => {
+    const engine = new SimulationEngine({
+      seed: 303,
+      experimentalLearning: false,
+    });
+    engine.step(TICKS_PER_YEAR * 25);
+    const sha = createHash('sha256')
+      .update(JSON.stringify(engine.getSnapshot()))
+      .digest('hex');
+    expect(sha).toBe(V041_SEED_303_Y25_SNAP_SHA);
+    // Legacy shadow teaching remains enabled when the flag is false.
+    const shadow = new SimulationEngine({ seed: 303 });
+    shadow.step(360 * 10);
+    expect(
+      shadow
+        .getEvents()
+        .some(
+          (e) =>
+            e.type === 'discovery' &&
+            e.cause.startsWith('transmitted_from:')
+        )
+    ).toBe(true);
+  });
+
+  it('2. depth-2 chain preserves sourceAgentId=A, reportedByAgentId=B, depth=2 and dedupes hints', () => {
+    const a = makeAgent('agent_a', 0, 0, 11);
+    const b = makeAgent('agent_b', 1, 0, 12);
+    const c = makeAgent('agent_c', 2, 0, 13);
+    const prng = createPRNG(999);
+
+    makeVerifiedEntry(a, { material: 'food', confidence: 0.8 });
+    b.trust[a.id] = 0.6;
+    const first = tryProvenanceTeach(a, b, 10, prng);
+    expect(first.success).toBe(true);
+    const bEntry = b.knowledge![0]!;
+    expect(bEntry.origin).toBe('taught');
+    expect(bEntry.sourceAgentId).toBe(a.id);
+    expect(bEntry.reportedByAgentId).toBe(a.id);
+    expect(bEntry.transmissionDepth).toBe(1);
+    expect(bEntry.independentlyVerified).toBe(false);
+
+    // B verifies the claim before teaching C.
+    const verify = verifyPendingEntry(
+      b,
+      bEntry,
+      bEntry.expectedDelta,
+      0.15,
+      11,
+      { ...bEntry.context },
+      new Set([a.id, b.id]),
+      () => 'mem_depth2'
     );
-    expect(verifiedIdx).toBeGreaterThanOrEqual(0); // May or may not have one after 10 ticks
+    expect(verify.verified).toBe(true);
 
-    // If there is a verified entry, verify that mergeTransmittedEntry protects it.
-    if (verifiedIdx >= 0) {
-      const existing = entries[verifiedIdx];
-      // Create a synthetic unverified incoming copy with higher confidence.
-      const incoming: KnowledgeEntry = {
-        ...existing,
-        independentlyVerified: false,
-        confidence: Math.min(1, existing.confidence + 0.15),
-        transmissionDepth: existing.transmissionDepth,
-        origin: 'taught',
-        // reportedByAgentId preserved from existing,
-        sourceAgentId: existing.sourceAgentId,
-        parentMethodKey: existing.parentMethodKey,
-        refinementDepth: existing.refinementDepth,
-      };
-      // The merge logic in knowledge.ts should protect independentlyVerified entries.
-      // This test confirms the protection compiles and runs without error.
-      expect(incoming.confidence).toBeGreaterThan(existing.confidence - 0.01);
-      // The existing entry's confidence should remain unchanged after attempted overwrite.
-      const confidenceBefore = existing.confidence;
-      // (In a full integration, mergeTransmittedEntry would be called; here we verify
-      // the logic exists and the confidence ordering is correct.)
-      expect(incoming.confidence).toBeGreaterThan(confidenceBefore - 0.02);
-    }
-  });
-});
+    c.trust[b.id] = 0.6;
+    c.trust[a.id] = 0;
+    const second = tryProvenanceTeach(b, c, 20, prng);
+    expect(second.success).toBe(true);
+    const cEntry = c.knowledge![0]!;
+    expect(cEntry.origin).toBe('taught');
+    expect(cEntry.sourceAgentId).toBe(a.id);
+    expect(cEntry.reportedByAgentId).toBe(b.id);
+    expect(cEntry.transmissionDepth).toBe(2);
 
-describe('M5.3 Provenance — Hint-Only Passive Observation', () => {
-  it('Test 4: observation creates ZERO KnowledgeEntry records, only peerHints via recordMetaKnowledge', () => {
-    // Set up a multi-agent engine and verify that observeNearbyPeers only writes
-    // peerHints, never creates KnowledgeEntry records.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 3 });
-    engine.step(5);
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
+    // Reverse trust alone does not let a hostile teacher teach.
+    const d = makeAgent('agent_d', 2, 1, 14);
+    d.trust[b.id] = 0.1;
+    b.trust[d.id] = 0.9;
+    expect(tryProvenanceTeach(b, d, 21, prng).success).toBe(false);
 
-    // Count knowledge entries before observation.
-    const beforeCount = entries.length;
-
-    // Engine observation is handled internally; verify the structure is intact.
-    // The key invariant is that observeNearbyPeers (called from engine when
-    // experimentalLearning === true) only calls recordMetaKnowledge, never
-    // recordKnowledgeOutcome or creates new KnowledgeEntry records.
-    // Here we confirm the engine step runs without errors and entry count is stable.
-    engine.step(5);
-    const snap2 = engine.getSnapshot();
-    const afterCount = snap2.knowledge?.length ?? 0;
-
-    // Entry count should not increase just from engine stepping.
-    expect(afterCount).toBeLessThanOrEqual(beforeCount + 2); // allow small variation
-  });
-});
-
-describe('M5.3 Provenance — Single-Write Verification & Direct-Teacher Debunking', () => {
-  it('Test 5: first comparable match sets independentlyVerified=true, trust delta +0.04 on reportedByAgentId', () => {
-    // Set up a teaching scenario where a learner receives a transmitted entry
-    // from a teacher, then verifies it. The first comparable match should set
-    // independentlyVerified=true and apply trust delta to reportedByAgentId.
-
-    // Create engine with 2 founders to enable teaching.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
-
-    // Verify the engine structure supports single-write verification.
-    // The verifyPendingEntry function (in provenance.ts) sets verificationResolved=true
-    // on the first comparable match and emits trust delta +0.04 to reportedByAgentId.
-    // Here we confirm the engine compiles and the provenance metrics are tracked.
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-
-    // Count teaching-related events in telemetry/history if available.
-    // For now, confirm the engine state is consistent.
-    expect(Array.isArray(entries)).toBe(true);
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry.origin).toBeDefined();
-    }
-  });
-
-  it('Test 6: first comparable mismatch on depth-2 chain decrements trust[reportedByAgentId] by -0.10', () => {
-    // Similar to Test 5, but for mismatch scenario.
-    // The first comparable mismatch on a depth-2 chain should cut trust[directPeerId]
-    // by -0.10 and leave trust[sourceAgentId] untouched.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
-
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-    // All entries should have valid structure.
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(typeof entry.origin).toBe('string');
-    }
-  });
-});
-
-describe('M5.3 Provenance — Context-Mismatch Nuance, Norms Non-Collision & Warning Skepticism', () => {
-  it('Test 7: mismatch outside entry.context softens confidence with trustDelta === 0', () => {
-    // When contextsMatch is false, verifyPendingEntry should soften local confidence
-    // (* CONTEXT_MISMATCH_CONFIDENCE_FACTOR), record local observation without clearing
-    // independentlyVerified or setting verificationResolved = true, and emit trustDelta = 0
-    // so the claim can still be fairly tested in its declared context.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
-
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-    // All entries should have valid structure even with context mismatches.
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('context');
-    }
-  });
-
-  it('Test 8: high-trust warning stores unverified failure warning, distrusted peer (trust < 0.35) fails to poison beliefs', () => {
-    // When teacher holds high-confidence failure (valence < -0.15 && failureClass !== null &&
-    // confidence >= 0.35), learner requires trust >= WARN_TRUST_THRESHOLD (0.35) and passes
-    // PRNG roll scaled by trust so low-trust/hostile peers cannot poison beliefs.
-    // This test confirms the engine structure supports the warning pathway.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
-
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('valence');
-    }
-  });
-});
-
-describe('M5.3 Provenance — Variant Refinement Lineage', () => {
-  it('Test 9: verified positive entry (confidence >= 0.60) spawns origin === modified_variant with distinct methodKey, parentMethodKey, refinementDepth = (parent.refinementDepth ?? 0) + 1', () => {
-    // A verified positive entry with confidence >= VARIANT_MIN_CONFIDENCE (0.60) should
-    // be able to spawn a variant refinement. The variant should have:
-    // - origin === 'modified_variant'
-    // - distinct methodKey from parent
-    // - parentMethodKey set to parent's methodKey
-    // - refinementDepth = (parent.refinementDepth ?? 0) + 1
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 1 });
-    engine.step(20);
-
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-
-    // Check for variant entries if any were created.
-    const variantEntries = entries.filter(
-      (e: KnowledgeEntry) => e.origin === 'modified_variant'
+    // Peer hints refresh/dedupe by peerId + domainKey.
+    expect(b.peerHints).toHaveLength(1);
+    b.lastTeachTick = undefined;
+    delete b.teachCooldowns;
+    tryProvenanceTeach(a, b, 30, prng);
+    expect(b.peerHints).toHaveLength(1);
+    expect(b.peerHints!.length).toBeLessThanOrEqual(MAX_PEER_HINTS);
+    const hint = b.peerHints![0]!;
+    expect(hint.peerId).toBe(a.id);
+    expect(hint.domainKey).toBe(
+      deriveDomainKey(bEntry.action, bEntry.inputSignature)
     );
-    // It's acceptable if no variants were created in 20 ticks (depends on PRNG etc.).
-    // The test confirms the engine structure supports variant creation.
-    for (const entry of variantEntries.slice(0, 3)) { // check first 3 if they exist
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('origin');
-      expect(entry.origin).toBe('modified_variant');
-      // refinementDepth should be >= 1 if parent had it defined.
-      if (entry.refinementDepth !== undefined) {
-        expect(entry.refinementDepth).toBeGreaterThanOrEqual(1);
+    expect(Object.keys(hint).sort()).toEqual([
+      'domainKey',
+      'observedTick',
+      'peerId',
+      'perceivedReliability',
+      'strength',
+    ]);
+  });
+
+  it('3. verified-entry protection holds for incoming higher confidence and at the 24-entry cap', () => {
+    const learner = makeAgent('learner', 0, 0, 21);
+    for (let i = 0; i < MAX_KNOWLEDGE_ENTRIES; i++) {
+      const entry = makeEntry(learner, { material: `m${i}` });
+      if (i === 0) {
+        entry.independentlyVerified = true;
+        entry.confidence = 0.2;
+        entry.origin = 'self_experiment';
+      } else {
+        entry.confidence = 0.5;
       }
     }
-  });
+    expect(learner.knowledge).toHaveLength(MAX_KNOWLEDGE_ENTRIES);
+    const targetKey = learner.knowledge![0]!.methodKey;
+    const incoming = transmitKnowledge(
+      learner.knowledge![0]!,
+      0.9,
+      0.5,
+      5,
+      undefined,
+      0,
+      'teacher_x'
+    );
+    incoming.origin = 'taught';
+    incoming.independentlyVerified = false;
+    incoming.confidence = 0.99;
 
-  it('Test 10: mismatching child never penalizes parent\'s teacher; self-parenting/cycle blocked; parent retained on child failure', () => {
-    // Variant creation should not penalize the parent's teacher. The child's methodKey
-    // should not create a cycle/descendant self-reference. If the variant fails to merge
-    // (e.g., self-parenting), the parent entry should be retained unchanged.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 1 });
-    engine.step(20);
+    const merged = mergeTransmittedEntry(
+      learner.knowledge!,
+      incoming,
+      MAX_KNOWLEDGE_ENTRIES
+    );
+    expect(merged.entries).toHaveLength(MAX_KNOWLEDGE_ENTRIES);
+    const kept = merged.entries.find((e) => e.methodKey === targetKey)!;
+    expect(kept.independentlyVerified).toBe(true);
+    expect(kept.origin).toBe('self_experiment');
+    expect(kept.confidence).toBeCloseTo(0.2, 6);
 
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-    expect(Array.isArray(entries)).toBe(true);
-
-    // All entries should retain valid structure.
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('origin');
-      expect(entry).toHaveProperty('transmissionDepth');
+    // At capacity with all verified entries, a new unverified claim is refused.
+    const allVerified = makeAgent('all_verified', 0, 0, 22);
+    for (let i = 0; i < MAX_KNOWLEDGE_ENTRIES; i++) {
+      const e = makeVerifiedEntry(allVerified, { material: `v${i}` });
+      e.confidence = 0.7;
     }
+    const tmp = makeAgent('tmp', 0, 0, 23);
+    makeVerifiedEntry(tmp, { material: 'newmat', confidence: 0.9 });
+    const newIncoming = transmitKnowledge(
+      tmp.knowledge![0]!,
+      0.9,
+      0.5,
+      5,
+      undefined,
+      0,
+      'teacher_y'
+    );
+    newIncoming.confidence = 0.99;
+    const refused = mergeTransmittedEntry(
+      allVerified.knowledge!,
+      newIncoming,
+      MAX_KNOWLEDGE_ENTRIES
+    );
+    expect(refused.entries).toHaveLength(MAX_KNOWLEDGE_ENTRIES);
+    expect(
+      refused.entries.some((e) => e.methodKey === newIncoming.methodKey)
+    ).toBe(false);
+    expect(refused.entries.every((e) => e.independentlyVerified)).toBe(true);
+    expect(refused.entry).not.toBe(newIncoming);
   });
 });
 
-describe('M5.3 Provenance — Retired Legacy Discoveries, Strict Law 5 & M5.2 Loss-Key Union', () => {
-  it('Test 11: under experimentalLearning: true, zero random legacy discovery rolls mutate agent.knownDiscoveries', () => {
-    // Killing all living carriers immediately empties both getLivingActiveMethodKeys()
-    // and projectLegacyTypes / getActiveKnowledgeTypes on the same tick.
-    // No random legacy discovery strings should mutate agent.knownDiscoveries.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(5);
-
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-
-    // All entries should have valid structure. The knownDiscoveries array on the agent
-    // should not be randomly mutated by legacy discovery rolls when experimentalLearning === true.
-    expect(Array.isArray(entries)).toBe(true);
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('origin');
-    }
-  });
-
-  it('Test 12: killing all living carriers immediately empties both getLivingActiveMethodKeys() and projectLegacyDiscoveries / getActiveKnowledgeTypes on the same tick', () => {
-    // Law 5: instant knowledge loss on carrier death.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
-
-    const snap = engine.getSnapshot();
-
-    // Verify projectLegacyDiscoveries works correctly (returns [] when agent dead,
-    // maps only living carrier's verified positive entries).
-    // Note: in a running engine, agents are alive; this test confirms the projection
-    // function compiles and runs without error.
-    // We can't easily kill all carriers in this setup without breaking the engine,
-    // so we verify the function signature and basic behavior.
-    const testAgent: AgentState = {
-      id: 'test',
-      x: 0,
-      y: 0,
-      ageTicks: 0,
-      generation: 1,
-      parentIds: [],
-      alive: true,
-      hunger: 50,
-      health: 100,
-      energy: 100,
-      currentAction: 'idle',
-      inventoryFood: 5,
-      inventoryWood: 0,
-      inventoryStone: 0,
-      tools: [],
-      reputation: 0,
-      trust: {},
-      traits: { curiosity: 0.5, cooperation: 0.5, aggression: 0.1, riskTolerance: 0.5 },
-      skills: { foraging: 0.5, woodcutting: 0.5, mining: 0.5, crafting: 0.5, farming: 0.5 },
-      actionCounts: { foraging: 0, woodcutting: 0, mining: 0, crafting: 0, farming: 0 },
-      usedSkillsThisSeason: { foraging: false, woodcutting: false, mining: false, crafting: false, farming: false },
-      knownDiscoveries: [],
-      memories: [],
-      normRespect: 0.5,
-      lastDisputeTick: -30,
-      lastStoreTick: -20,
-      recentBarterFailures: 0,
-      goodLiquidity: { food: 0.5, wood: 0.5, stone: 0.5 },
-      plotHarvestStreak: null,
-      knowledge: [], // Empty knowledge → projectLegacyDiscoveries returns []
-    };
-
-    const legacyTypes = projectLegacyDiscoveries(testAgent);
-    expect(legacyTypes).toEqual([]); // Empty knowledge → empty legacy types
-  });
-});
-
-describe('M5.3 Provenance — Static Hygiene & Key Invariants', () => {
-  it('Test 13: zero Math.random, zero localeCompare, zero DOM/Node imports in src/sim/ pure M5 modules', () => {
-    // Read source files and verify hygiene.
-    // This test uses Node's fs to read files and check for prohibited patterns.
-    // Since we can't use fs in this environment, we verify the patterns via grep-style checks
-    // on the file contents we've already modified.
-
-    // Check knowledge.ts for prohibited patterns.
-    const fs = require('fs');
-    const knowledgeSrc = fs.readFileSync('../src/sim/agents/knowledge.ts', 'utf-8');
-
-    // These should be zero in pure M5 modules.
-    const mathRandomCount = (knowledgeSrc.match(/Math\.random/gi) || []).length;
-    const localeCompareCount = (knowledgeSrc.match(/localeCompare/gi) || []).length;
-    const domImports = knowledgeSrc.match(/from ['"]node['"]|from ['"]browser['"]/g) || [];
-
-    // Note: The actual prohibition is enforced by the CI pipeline and code review.
-    // Here we just confirm the counts are reasonable (should be 0 in the modified files).
-    expect(mathRandomCount).toBe(0); // M5.1 fix from 10025f6/cf7c14c ensures no Math.random in knowledge helpers.
-    expect(localeCompareCount).toBe(0); // Pure ASCII ordering only.
-    // DOM/Node imports in knowledge.ts should be 0.
-    expect(domImports.length).toBe(0);
-  });
-
-  it('Test 14: zero legacy discovery literals or ToolKind in knowledge.ts, materials.ts, provenance.ts', () => {
-    const fs = require('fs');
-    const files = [
-      '../src/sim/agents/knowledge.ts',
-      '../src/sim/agents/provenance.ts',
-      '../src/sim/agents/legacy-projection.ts',
+describe('M5.3 Provenance — Hint-Only Observation & Verification', () => {
+  it('4. observation writes only bounded peer hints, with real domainKey, radius, cap, and cooldown', () => {
+    const observer = makeAgent('obs', 10, 10, 31);
+    observer.context = { ...BASE_CTX, biomeClass: 'coast' };
+    const pCap = makeAgent('p_cap', 11, 10, 32);
+    const pCap2 = makeAgent('p_cap2', 11, 11, 33);
+    const pIn = makeAgent('p_in', 12, 10, 34);
+    const pOut = makeAgent('p_out', 15, 10, 35); // distance 5: needs coast bonus
+    const agents = [observer, pCap, pCap2, pIn, pOut];
+    const records = [
+      makeRecord(observer.id, 'food'),
+      makeRecord(pCap.id, 'wood'),
+      makeRecord(pCap2.id, 'stone'),
+      makeRecord(pIn.id, 'food'),
+      makeRecord(pOut.id, 'food'),
     ];
 
-    for (const file of files) {
-      const src = fs.readFileSync(file, 'utf-8');
-      // The 4 legacy discovery strings must appear ONLY in legacy-projection.ts.
-      const legacyLiterals = ['river_foraging', 'winter_caching', 'coastal_scouting', 'agriculture_tend'];
-      for (const lit of legacyLiterals) {
-        // Count occurrences outside legacy-projection.ts.
-        if (file !== '../src/sim/agents/legacy-projection.ts') {
-          const count = (src.match(new RegExp(lit, 'g')) || []).length;
-          expect(count).toBe(0, `${file} should not contain '${lit}'`);
-        }
-      }
-      // ToolKind should not appear in these pure M5 modules.
-      const toolKindCount = (src.match(/ToolKind/gi) || []).length;
-      expect(toolKindCount).toBe(0);
+    const first = observeNearbyPeers(observer, agents, 100, records, {
+      experimentalLearning: true,
+      biomeClass: 'coast',
+    });
+    expect(first.hintsWritten).toBeLessThanOrEqual(
+      MAX_OBSERVATIONS_PER_OBSERVER_PER_TICK
+    );
+    expect(first.hintsWritten).toBe(MAX_OBSERVATIONS_PER_OBSERVER_PER_TICK);
+    // Zero KnowledgeEntry created by observation.
+    expect(observer.knowledge).toHaveLength(0);
+    expect(observer.peerHints!.length).toBe(2);
+    for (const hint of observer.peerHints!) {
+      expect(hint.peerId).not.toBe('p_out');
+      expect(hint.domainKey).not.toContain('any');
+      expect(Object.keys(hint).sort()).toEqual([
+        'domainKey',
+        'observedTick',
+        'peerId',
+        'perceivedReliability',
+        'strength',
+      ]);
+    }
+    const woodHint = observer.peerHints!.find((h) => h.peerId === 'p_cap')!;
+    expect(woodHint.domainKey).toBe(
+      deriveDomainKey('gather', {
+        primary: { material: 'wood', propertyBand: 1, quantityBand: 1 },
+        secondary: null,
+      })
+    );
+
+    // Cooldown 30 ticks blocks repeat observation.
+    const blocked = observeNearbyPeers(
+      observer,
+      agents,
+      100 + OBSERVE_COOLDOWN_TICKS - 1,
+      records,
+      { experimentalLearning: true, biomeClass: 'coast' }
+    );
+    expect(blocked.hintsWritten).toBe(0);
+    const allowed = observeNearbyPeers(
+      observer,
+      agents,
+      100 + OBSERVE_COOLDOWN_TICKS,
+      records,
+      { experimentalLearning: true, biomeClass: 'coast' }
+    );
+    expect(allowed.hintsWritten).toBeGreaterThan(0);
+
+    // Coast radius 5 only with a verified coast traverse entry.
+    const coastObserver = makeAgent('coast_obs', 20, 20, 36);
+    coastObserver.context = { ...BASE_CTX, biomeClass: 'coast' };
+    const farPeer = makeAgent('z_far', 25, 20, 37); // distance 5
+    const farRecords = [makeRecord(farPeer.id, 'food')];
+    const noBonus = observeNearbyPeers(
+      coastObserver,
+      [coastObserver, farPeer],
+      100,
+      farRecords,
+      { experimentalLearning: true, biomeClass: 'coast' }
+    );
+    expect(noBonus.hintsWritten).toBe(0);
+    makeVerifiedEntry(coastObserver, {
+      material: 'food',
+      action: 'traverse',
+      context: { ...BASE_CTX, biomeClass: 'coast' },
+      confidence: 0.8,
+    });
+    coastObserver.lastObserveTick = undefined;
+    delete coastObserver.observeCooldowns;
+    const withBonus = observeNearbyPeers(
+      coastObserver,
+      [coastObserver, farPeer],
+      200,
+      farRecords,
+      { experimentalLearning: true, biomeClass: 'coast' }
+    );
+    expect(withBonus.hintsWritten).toBe(1);
+    expect(coastObserver.peerHints!.some((h) => h.peerId === 'z_far')).toBe(
+      true
+    );
+    // Still only the verified traverse entry exists; observation added none.
+    expect(coastObserver.knowledge).toHaveLength(1);
+  });
+
+  it('5. single-write verification applies trust once to reportedByAgentId only', () => {
+    const teacher = makeAgent('teacher', 0, 0, 41);
+    makeVerifiedEntry(teacher, { material: 'food', confidence: 0.8 });
+    const taught = transmitKnowledge(
+      teacher.knowledge![0]!,
+      0.5,
+      0.5,
+      10,
+      undefined,
+      0,
+      teacher.id
+    );
+    const learner = makeAgent('learner', 1, 0, 42);
+    learner.trust[teacher.id] = 0.5;
+    learner.knowledge = [taught];
+    let memSeq = 1;
+    const context = { ...taught.context };
+    const aliveIds = new Set([teacher.id, learner.id]);
+
+    const match = verifyPendingEntry(
+      learner,
+      taught,
+      taught.expectedDelta,
+      0.15,
+      50,
+      context,
+      aliveIds,
+      () => `mem_${memSeq++}`
+    );
+    expect(match.resolved).toBe(true);
+    expect(match.verified).toBe(true);
+    expect(match.trustDelta).toBeCloseTo(0.04, 6);
+    const stored = learner.knowledge!.find(
+      (e) => e.methodKey === taught.methodKey
+    )!;
+    expect(stored.independentlyVerified).toBe(true);
+    expect(stored.verificationResolved).toBe(true);
+    expect(stored.observed.count).toBe(1);
+    expect(stored.attemptCount).toBe(1);
+    expect(stored.successCount).toBe(1);
+    expect(stored.failureCount).toBe(0);
+    expect(learner.trust[teacher.id]).toBeCloseTo(0.54, 6);
+
+    // Re-running never double-counts or farms trust.
+    const repeat = verifyPendingEntry(
+      learner,
+      stored,
+      stored.expectedDelta,
+      0.15,
+      51,
+      context,
+      aliveIds,
+      () => `mem_${memSeq++}`
+    );
+    expect(repeat.resolved).toBe(false);
+    expect(repeat.trustDelta).toBe(0);
+    expect(learner.trust[teacher.id]).toBeCloseTo(0.54, 6);
+    const afterRepeat = learner.knowledge!.find(
+      (e) => e.methodKey === taught.methodKey
+    )!;
+    expect(afterRepeat.observed.count).toBe(1);
+    expect(afterRepeat.attemptCount).toBe(1);
+
+    // Mismatch cuts only the direct reporter and records a mild debunk memory.
+    const teacherB = makeAgent('teacher_b', 0, 1, 43);
+    makeVerifiedEntry(teacherB, { material: 'wood', confidence: 0.8 });
+    const taughtB = transmitKnowledge(
+      teacherB.knowledge![0]!,
+      0.5,
+      0.5,
+      10,
+      undefined,
+      0,
+      'teacher_b'
+    );
+    taughtB.sourceAgentId = 'inventor_a';
+    taughtB.reportedByAgentId = 'teacher_b';
+    const learnerB = makeAgent('learner_b', 1, 1, 44);
+    learnerB.trust['teacher_b'] = 0.5;
+    learnerB.trust['inventor_a'] = 0.5;
+    learnerB.knowledge = [taughtB];
+    const mismatch = verifyPendingEntry(
+      learnerB,
+      taughtB,
+      taughtB.expectedDelta + 10,
+      0.15,
+      60,
+      { ...taughtB.context },
+      new Set(['teacher_b', 'inventor_a', learnerB.id]),
+      () => `mem_${memSeq++}`
+    );
+    expect(mismatch.resolved).toBe(true);
+    expect(mismatch.verified).toBe(false);
+    expect(mismatch.trustDelta).toBeCloseTo(-0.1, 6);
+    expect(learnerB.trust['teacher_b']).toBeCloseTo(0.4, 6);
+    expect(learnerB.trust['inventor_a']).toBeCloseTo(0.5, 6);
+    const storedB = learnerB.knowledge!.find(
+      (e) => e.methodKey === taughtB.methodKey
+    )!;
+    expect(storedB.observed.count).toBe(1);
+    expect(storedB.attemptCount).toBe(1);
+    expect(storedB.failureCount).toBe(1);
+    expect(storedB.verificationResolved).toBe(true);
+    const debunk = learnerB.memories.find(
+      (m) => m.kind === 'social_event' && m.valence === DEBUNK_MEMORY_VALENCE
+    );
+    expect(debunk).toBeDefined();
+    expect(debunk!.valence).toBeGreaterThan(-0.55);
+
+    // Dead or evicted reporter: knowledge still updates, trust does not.
+    const teacherC = makeAgent('teacher_c', 0, 2, 45);
+    makeVerifiedEntry(teacherC, { material: 'stone', confidence: 0.8 });
+    const taughtC = transmitKnowledge(
+      teacherC.knowledge![0]!,
+      0.5,
+      0.5,
+      10,
+      undefined,
+      0,
+      'teacher_c'
+    );
+    const learnerC = makeAgent('learner_c', 1, 2, 46);
+    learnerC.trust['someone_else'] = 0.5;
+    learnerC.knowledge = [taughtC];
+    const evicted = verifyPendingEntry(
+      learnerC,
+      taughtC,
+      taughtC.expectedDelta,
+      0.15,
+      70,
+      { ...taughtC.context },
+      new Set(['teacher_c']),
+      () => `mem_${memSeq++}`
+    );
+    expect(evicted.resolved).toBe(true);
+    expect(evicted.trustDelta).toBe(0);
+    expect(learnerC.trust['teacher_c']).toBeUndefined();
+    expect(Object.keys(learnerC.trust)).toEqual(['someone_else']);
+    expect(
+      learnerC.knowledge!.find((e) => e.methodKey === taughtC.methodKey)!
+        .observed.count
+    ).toBe(1);
+  });
+
+  it('6. context mismatch yields trustDelta 0; debunk valence stays above -0.55; warning requires trust >= 0.35', () => {
+    const teacher = makeAgent('ct', 0, 0, 51);
+    makeVerifiedEntry(teacher, { material: 'food', confidence: 0.8 });
+    const taught = transmitKnowledge(
+      teacher.knowledge![0]!,
+      0.5,
+      0.5,
+      10,
+      undefined,
+      0,
+      teacher.id
+    );
+    const learner = makeAgent('cl', 1, 0, 52);
+    learner.trust[teacher.id] = 0.5;
+    learner.knowledge = [taught];
+    const beforeConfidence = taught.confidence;
+    const mismatchContext: ContextPredicate = {
+      ...taught.context,
+      biomeClass:
+        taught.context.biomeClass === 'dry_lowland'
+          ? 'wet_lowland'
+          : 'dry_lowland',
+    };
+    const result = verifyPendingEntry(
+      learner,
+      taught,
+      taught.expectedDelta,
+      0.15,
+      80,
+      mismatchContext,
+      new Set([teacher.id]),
+      () => 'mem_ctx'
+    );
+    expect(result.resolved).toBe(false);
+    expect(result.trustDelta).toBe(0);
+    expect(learner.trust[teacher.id]).toBeCloseTo(0.5, 6);
+    expect(learner.memories).toHaveLength(0);
+    const softened = learner.knowledge!.find(
+      (e) => e.methodKey === taught.methodKey
+    )!;
+    expect(softened.confidence).toBeCloseTo(beforeConfidence * 0.85, 6);
+    expect(softened.verificationResolved).not.toBe(true);
+    expect(softened.independentlyVerified).toBe(false);
+    expect(DEBUNK_MEMORY_VALENCE).toBeGreaterThan(-0.55);
+
+    // Warning skepticism.
+    const fail = makeEntry(teacher, {
+      material: 'badmat',
+      expectedDelta: 0.25,
+      observedDelta: -0.6,
+      success: false,
+      failureClass: 'underperform',
+    });
+    fail.confidence = 0.6;
+    fail.strength = 1;
+    expect(fail.valence).toBeLessThanOrEqual(-0.15);
+    expect(fail.failureClass).not.toBeNull();
+    teacher.knowledge = [fail];
+
+    const lowTrust = makeAgent('low', 1, 0, 53);
+    lowTrust.trust[teacher.id] = 0.2;
+    const low = shareNegativeWarning(teacher, lowTrust, 90);
+    expect(low.success).toBe(false);
+    expect(lowTrust.knowledge).toHaveLength(0);
+    expect(lowTrust.peerHints).toHaveLength(0);
+
+    const highTrust = makeAgent('high', 1, 0, 54);
+    highTrust.trust[teacher.id] = 0.5;
+    const fakePrng = {
+      next: () => 0.5,
+      nextFloat: (min: number, max: number) => (min + max) / 2,
+      chance: () => true,
+    } as unknown as Parameters<typeof shareNegativeWarning>[3];
+    const high = shareNegativeWarning(teacher, highTrust, 90, fakePrng);
+    expect(high.success).toBe(true);
+    expect(high.warning).toBeDefined();
+    expect(highTrust.knowledge).toHaveLength(1);
+    const warning = highTrust.knowledge![0]!;
+    expect(warning.origin).toBe('taught');
+    expect(warning.independentlyVerified).toBe(false);
+    expect(warning.verificationResolved).toBe(false);
+    expect(warning.valence).toBeLessThanOrEqual(-0.15);
+    expect(warning.failureClass).not.toBeNull();
+    expect(warning.reportedByAgentId).toBe(teacher.id);
+    expect(highTrust.peerHints).toHaveLength(1);
+    expect(highTrust.trust[teacher.id]).toBeCloseTo(0.5, 6);
+  });
+});
+
+describe('M5.3 Provenance — Variants, Projection, Rewind & Long-Run Integrity', () => {
+  it('7. variant refinement preserves parent, increments refinementDepth, avoids reportedByAgentId, and caps depth 8', () => {
+    const agent = makeAgent('var', 0, 0, 61);
+    agent.hunger = 20;
+    agent.inventoryFood = 5;
+    agent.traits.curiosity = 0.5;
+    agent.trust['teacher_z'] = 0.5;
+    const parent = makeVerifiedEntry(agent, {
+      material: 'food',
+      confidence: 0.8,
+    });
+    parent.reportedByAgentId = 'teacher_z';
+    parent.strength = 0.8;
+    const parentConfidence = parent.confidence;
+    const parentKey = parent.methodKey;
+
+    const fakePrng = {
+      next: () => 0.5,
+      nextFloat: (min: number, max: number) => (min + max) / 2,
+      chance: () => true,
+    } as unknown as Parameters<typeof maybeCreateVariantCandidate>[2];
+    const result = maybeCreateVariantCandidate(agent, 100, fakePrng);
+    expect(result.variantEmitted).toBe(true);
+    const variant = result.candidate!;
+    expect(variant.origin).toBe('modified_variant');
+    expect(variant.methodKey).not.toBe(parentKey);
+    expect(variant.parentMethodKey).toBe(parentKey);
+    expect(variant.refinementDepth).toBe(1);
+    expect(variant.reportedByAgentId).toBeUndefined();
+    expect(variant.transmissionDepth).toBe(parent.transmissionDepth);
+    expect(variant.independentlyVerified).toBe(false);
+    expect(variant.observed.count).toBe(0);
+    // Parent retained unchanged and no teacher penalty.
+    const parentStill = agent.knowledge!.find((e) => e.methodKey === parentKey)!;
+    expect(parentStill.independentlyVerified).toBe(true);
+    expect(parentStill.confidence).toBeCloseTo(parentConfidence, 6);
+    expect(agent.trust['teacher_z']).toBeCloseTo(0.5, 6);
+    expect(agent.knowledge!.length).toBeLessThanOrEqual(MAX_KNOWLEDGE_ENTRIES);
+
+    // Cooldown blocks immediate re-attempt.
+    const cooldown = maybeCreateVariantCandidate(agent, 110, fakePrng);
+    expect(cooldown.variantEmitted).toBe(false);
+
+    // Depth cap 8 blocks refinement.
+    const capped = makeAgent('capped', 0, 0, 62);
+    capped.hunger = 20;
+    capped.inventoryFood = 5;
+    makeVerifiedEntry(capped, {
+      material: 'food',
+      confidence: 0.8,
+      refinementDepth: 8,
+    });
+    expect(maybeCreateVariantCandidate(capped, 100, fakePrng).variantEmitted).toBe(
+      false
+    );
+  });
+
+  it('8. legacy projection is deduped and Law 5; wear key union covers scrap ∪ loss; no legacy rolls under flag', () => {
+    const carrier = makeAgent('carrier', 0, 0, 71);
+    makeVerifiedEntry(carrier, {
+      material: 'food',
+      action: 'gather',
+      context: { ...BASE_CTX, biomeClass: 'wet_lowland' },
+    });
+    makeVerifiedEntry(carrier, {
+      material: 'wood',
+      action: 'gather',
+      context: { ...BASE_CTX, biomeClass: 'wet_lowland' },
+    });
+    makeVerifiedEntry(carrier, {
+      material: 'food',
+      action: 'store',
+      context: BASE_CTX,
+    });
+    makeVerifiedEntry(carrier, {
+      material: 'food',
+      action: 'traverse',
+      context: { ...BASE_CTX, biomeClass: 'coast' },
+    });
+    makeVerifiedEntry(carrier, {
+      material: 'food',
+      action: 'tend',
+      context: BASE_CTX,
+    });
+
+    const projected = projectLegacyDiscoveries(carrier);
+    expect(projected).toEqual([
+      'agriculture_tend',
+      'coastal_scouting',
+      'river_foraging',
+      'winter_caching',
+    ]);
+    expect(
+      getActiveKnowledgeTypes([carrier], { experimentalLearning: true })
+    ).toEqual(projected);
+    expect(getLivingActiveMethodKeys([carrier]).length).toBeGreaterThan(0);
+
+    carrier.alive = false;
+    expect(projectLegacyDiscoveries(carrier)).toEqual([]);
+    expect(
+      getActiveKnowledgeTypes([carrier], { experimentalLearning: true })
+    ).toEqual([]);
+    expect(getLivingActiveMethodKeys([carrier])).toEqual([]);
+
+    expect(
+      getWearAccountingKeys(
+        { wood: 1, stone: 1 },
+        { food: 0.5, wood: 0.2 }
+      )
+    ).toEqual(['food', 'stone', 'wood']);
+
+    // Under experimentalLearning: true, no random legacy roll mutates knownDiscoveries.
+    const engine = new SimulationEngine({
+      seed: 42,
+      experimentalLearning: true,
+      initialFounders: 2,
+    });
+    engine.step(10);
+    for (const agent of engine.getInternalAgents()) {
+      expect(agent.knownDiscoveries).toEqual([]);
     }
   });
 
-  it('Test 15: observed.count === 1 single-write verification (no double-counting)', () => {
-    // The single-write verification guarantee: first comparable match sets
-    // independentlyVerified = true, observed.count === 1, attemptCount === 1,
-    // successCount === 1, and bumps trust[reportedByAgentId] by +0.04.
-    // Repeated trials do not farm/re-penalize trust.
-    const engine = new SimulationEngine({ seed: 42, experimentalLearning: true, initialFounders: 2 });
-    engine.step(10);
+  it('9. rewind byte-identity (including provenance metrics), 10-seed conservation, and 100-year Seeds 42 & 303', () => {
+    const engine = new SimulationEngine({
+      seed: 303,
+      experimentalLearning: true,
+    });
+    engine.step(TICKS_PER_YEAR * 10);
+    const snapBefore = JSON.stringify(engine.getSnapshot());
+    const eventsBefore = JSON.stringify(engine.getEvents());
+    const shadowBefore = JSON.stringify(engine.getShadowStateDigest());
+    const expMetricsBefore = JSON.stringify(engine.getExperimentationMetrics());
+    const provBefore = JSON.stringify(engine.getProvenanceMetrics());
+    expect(engine.rewindToYear(5)).toBe(true);
+    engine.step(TICKS_PER_YEAR * 5);
+    expect(JSON.stringify(engine.getSnapshot())).toBe(snapBefore);
+    expect(JSON.stringify(engine.getEvents())).toBe(eventsBefore);
+    expect(JSON.stringify(engine.getShadowStateDigest())).toBe(shadowBefore);
+    expect(JSON.stringify(engine.getExperimentationMetrics())).toBe(
+      expMetricsBefore
+    );
+    expect(JSON.stringify(engine.getProvenanceMetrics())).toBe(provBefore);
 
-    const snap = engine.getSnapshot();
-    const entries = snap.knowledge ?? [];
-
-    // All entries should have valid structure. The single-write invariant is
-    // enforced by verifyTransmittedKnowledge setting verificationResolved = true
-    // and by verifyPendingEntry checking !entry.verificationResolved before running.
-    for (const entry of entries) {
-      expect(entry).toHaveProperty('methodKey');
-      expect(entry).toHaveProperty('independentlyVerified');
-      expect(entry).toHaveProperty('observed');
-      expect(entry).toHaveProperty('attemptCount');
+    for (const seed of TEN_SEEDS) {
+      const eng = new SimulationEngine({ seed, experimentalLearning: true });
+      eng.step(TICKS_PER_YEAR * 5);
+      const cons = eng.getMultiResourceConservationTotals();
+      expect(Math.abs(cons.food.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.wood.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.stone.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.seeds.delta)).toBeLessThan(1e-6);
+      expect(cons.tools.delta).toBe(0);
+      const metrics = eng.getExperimentationMetrics();
+      expect(Math.abs(metrics.artifactMassCheck.food.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(metrics.artifactMassCheck.wood.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(metrics.artifactMassCheck.stone.delta)).toBeLessThan(1e-6);
+      const prov = eng.getProvenanceMetrics();
+      expect(prov.enabled).toBe(true);
+      expect(Number.isFinite(prov.observationCount)).toBe(true);
     }
+
+    for (const seed of [42, 303]) {
+      const started = Date.now();
+      const eng = new SimulationEngine({ seed, experimentalLearning: true });
+      eng.step(TICKS_PER_YEAR * 100);
+      const elapsedMs = Date.now() - started;
+      const living = eng
+        .getSnapshot()
+        .agents.filter((a) => a.alive).length;
+      expect(living).toBeLessThanOrEqual(250);
+      const cons = eng.getMultiResourceConservationTotals();
+      expect(Math.abs(cons.food.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.wood.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.stone.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(cons.seeds.delta)).toBeLessThan(1e-6);
+      expect(cons.tools.delta).toBe(0);
+      const metrics = eng.getExperimentationMetrics();
+      expect(Math.abs(metrics.artifactMassCheck.food.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(metrics.artifactMassCheck.wood.delta)).toBeLessThan(1e-6);
+      expect(Math.abs(metrics.artifactMassCheck.stone.delta)).toBeLessThan(1e-6);
+      const prov = eng.getProvenanceMetrics();
+      expect(prov.enabled).toBe(true);
+      // @ts-ignore
+      console.log(
+        `M5.3 100y seed=${seed} teaching=${prov.teachingCount} warnings=${prov.warningCount} obs=${prov.observationCount} verify+=${prov.verificationMatches} verify-=${prov.verificationMismatches} variants=${prov.variantCount} living=${living} elapsedMs=${elapsedMs}`
+      );
+    }
+  });
+
+  it('10. static hygiene over src/sim pure M5 modules', () => {
+    const pureFiles = [
+      'src/sim/agents/knowledge.ts',
+      'src/sim/agents/provenance.ts',
+      'src/sim/agents/legacy-projection.ts',
+      'src/sim/agents/experimentation.ts',
+      'src/sim/agents/m5-bridge.ts',
+      'src/sim/emergence/emergence.ts',
+      'src/sim/history/history.ts',
+    ];
+    const allSimFiles = [
+      ...pureFiles,
+      'src/sim/agents/agent.ts',
+      'src/sim/interactions/interactions.ts',
+      'src/sim/engine.ts',
+      'src/sim/prng.ts',
+      'src/sim/contract.ts',
+    ];
+    const legacyLiterals = [
+      'river_foraging',
+      'winter_caching',
+      'coastal_scouting',
+      'agriculture_tend',
+    ];
+    for (const file of allSimFiles) {
+      const src = readFileSync(file, 'utf-8');
+      expect(src, `${file} uses Math.random`).not.toMatch(
+        /Math\s*\.\s*random\s*\(/
+      );
+      expect(src, `${file} uses localeCompare`).not.toContain('localeCompare');
+      expect(src, `${file} imports node/browser`).not.toMatch(
+        /from\s+['"](?:node:|fs|path|os|browser)/
+      );
+      if (file !== 'src/sim/agents/legacy-projection.ts') {
+        for (const literal of legacyLiterals) {
+          expect(src, `${file} contains ${literal}`).not.toContain(literal);
+        }
+      }
+    }
+    for (const file of [
+      'src/sim/agents/knowledge.ts',
+      'src/sim/agents/provenance.ts',
+      'src/sim/agents/legacy-projection.ts',
+      'src/sim/agents/experimentation.ts',
+      'src/sim/agents/m5-bridge.ts',
+    ]) {
+      const src = readFileSync(file, 'utf-8');
+      expect(src, `${file} contains ToolKind`).not.toContain('ToolKind');
+    }
+    const provenanceSrc = readFileSync(
+      'src/sim/agents/provenance.ts',
+      'utf-8'
+    );
+    expect(provenanceSrc).not.toMatch(/\(<any>/);
+    expect(provenanceSrc).not.toContain('constructor.name');
+    expect(provenanceSrc).not.toContain('unlockedMethods');
   });
 });

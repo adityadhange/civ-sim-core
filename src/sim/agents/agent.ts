@@ -64,23 +64,36 @@ import {
   selectExperimentCandidate,
 } from './experimentation.js';
 import {
+  KNOWLEDGE_MIN_STRENGTH,
   recordKnowledgeOutcome,
+  type ActionPrimitive,
+  type BiomeClass,
+  type ContextPredicate,
   type KnowledgeEntry,
   type MetaKnowledgeEntry,
 } from './knowledge.js';
+import {
+  projectLegacyDiscoveries,
+  SKILL_AGRICULTURE_TEND,
+  SKILL_COASTAL_SCOUTING,
+  SKILL_RIVER_FORAGING,
+  SKILL_WINTER_CACHING,
+} from './legacy-projection.js';
 import {
   buildContextPredicate,
   buildInputSignatureFromAction,
 } from './m5-bridge.js';
 
+export {
+  SKILL_AGRICULTURE_TEND,
+  SKILL_COASTAL_SCOUTING,
+  SKILL_RIVER_FORAGING,
+  SKILL_WINTER_CACHING,
+};
+
 export const PERCEPTION_RADIUS = 4;
 export const BASE_MAX_INVENTORY_FOOD = 8.0;
 export const MAX_TRUST_PEERS = 40;
-
-export const SKILL_RIVER_FORAGING = 'river_foraging';
-export const SKILL_WINTER_CACHING = 'winter_caching';
-export const SKILL_COASTAL_SCOUTING = 'coastal_scouting';
-export const SKILL_AGRICULTURE_TEND = 'agriculture_tend';
 
 export interface AgentState {
   id: string;
@@ -125,6 +138,20 @@ export interface AgentState {
   peerHints?: MetaKnowledgeEntry[];
   artifacts?: ArtifactState[];
   lastExperimentTick?: number;
+  /** M5.3 teach cooldown (last tick a provenance teach or warning was accepted). */
+  lastTeachTick?: number;
+  /** M5.3 pair-loop attempt throttle (one provenance attempt per learner per 30 ticks). */
+  lastTeachAttemptTick?: number;
+  /** M5.3 observe cooldown (last tick observation wrote at least one hint). */
+  lastObserveTick?: number;
+  /** M5.3 variant generation cooldown (last tick a variant was created). */
+  lastVariantTick?: number;
+  /** Bounded per-pair/per-domain teach and warning cooldown timestamps. */
+  teachCooldowns?: Record<string, number>;
+  /** Bounded per-peer/per-domain observation cooldown timestamps. */
+  observeCooldowns?: Record<string, number>;
+  /** Quantized context of the agent's last executed tile (M5.3 observation radius). */
+  context?: ContextPredicate;
 }
 
 export const BASE_GOOD_LIQUIDITY = { food: 0.25, wood: 0.20, stone: 0.15 } as const;
@@ -132,6 +159,20 @@ export const BASE_GOOD_LIQUIDITY = { food: 0.25, wood: 0.20, stone: 0.15 } as co
 export function clamp(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
   return Math.max(min, Math.min(max, val));
+}
+
+function clamp01(val: number): number {
+  return clamp(val, 0, 1);
+}
+
+/** ASCII-sorted union of scrap and loss material keys for wear accounting. */
+export function getWearAccountingKeys(
+  scrap: Readonly<Record<string, number>>,
+  loss: Readonly<Record<string, number>>
+): string[] {
+  return Array.from(
+    new Set([...Object.keys(scrap), ...Object.keys(loss)])
+  ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
 export function getMaxInventoryFood(agent: Pick<AgentState, 'knownDiscoveries'>): number {
@@ -170,7 +211,7 @@ export function getVerifiedContextBonus(
     // Still give a small bonus based on the best viable entry's confidence.
     const best = viable.reduce(
       (a, b) => (a.confidence > b.confidence ? a : b),
-      viable[0]
+      viable[0]!
     );
     return clamp01(best.confidence);
   }
@@ -273,12 +314,6 @@ export function createAgent(
     peerHints: [],
     artifacts: [],
     lastExperimentTick: -50,
-  /** M5.3 teach cooldown (ticks since last successful provenance teach). */
-  lastTeachTick?: number,
-  /** M5.3 observe cooldown (ticks since last observation session). */
-  lastObserveTick?: number,
-  /** M5.3 variant generation cooldown (ticks since last variant candidate). */
-  lastVariantTick?: number,
   };
 }
 
@@ -782,7 +817,7 @@ export function stepAgentBiologyAndUtility(
   agent.hunger = clamp(agent.hunger + 1.15 * winterPenalty, 0, 100);
   agent.energy = clamp(agent.energy - 0.3, 0, 100);
 
-  // winter_caching (or insulated experimental artifact) reduces carried-food spoilage
+  // Winter caching (or insulated experimental artifact) reduces carried-food spoilage
   if (agent.inventoryFood > 0) {
     let spoilageRate = agent.knownDiscoveries.includes(SKILL_WINTER_CACHING)
       ? 0.00125
@@ -1104,9 +1139,7 @@ export function stepAgentBiologyAndUtility(
     // Use the deduplicated ASCII-sorted union of Object.keys(wearRes.scrap) and
     // Object.keys(wearRes.loss) so that a material key present in loss but not scrap
     // is also accounted for (lost mass that isn't salvaged).
-    const keys = Array.from(new Set([...Object.keys(wearRes.scrap), ...Object.keys(wearRes.loss)])).sort(
-      (a, b) => (a < b ? -1 : a > b ? 1 : 0)
-    );
+    const keys = getWearAccountingKeys(wearRes.scrap, wearRes.loss);
     for (const mat of keys) {
       const scrapQty = wearRes.scrap[mat] ?? 0;
       const baseLoss = wearRes.loss[mat] ?? 0;
@@ -1591,41 +1624,44 @@ export function stepAgentBiologyAndUtility(
     agent.hunger = clamp(agent.hunger - consumed * 11.8, 0, 100);
   }
 
-  // Independent skill discovery (strictly per-agent, no global unlocks)
+  // Independent skill discovery (strictly per-agent, no global unlocks).
+  // Disabled under experimentalLearning: true so legacy labels stay projection-only.
   const tileAfter = getTile(world, agent.x, agent.y);
-  if (
-    agent.currentAction === 'forage' &&
-    tileAfter?.biome === 'river_valley' &&
-    !agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING) &&
-    prng.chance(0.004 * agent.traits.curiosity)
-  ) {
-    agent.knownDiscoveries.push(SKILL_RIVER_FORAGING);
-    outcome.discovery = { name: SKILL_RIVER_FORAGING, cause: 'experimentation' };
-  } else if (
-    (season === 'autumn' || season === 'winter') &&
-    agent.inventoryFood >= 2.5 &&
-    !agent.knownDiscoveries.includes(SKILL_WINTER_CACHING) &&
-    prng.chance(0.003 * agent.traits.curiosity)
-  ) {
-    agent.knownDiscoveries.push(SKILL_WINTER_CACHING);
-    outcome.discovery = { name: SKILL_WINTER_CACHING, cause: 'experimentation' };
-  } else if (
-    agent.currentAction === 'explore' &&
-    tileAfter?.biome === 'coast' &&
-    !agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING) &&
-    prng.chance(0.004 * agent.traits.curiosity)
-  ) {
-    agent.knownDiscoveries.push(SKILL_COASTAL_SCOUTING);
-    outcome.discovery = { name: SKILL_COASTAL_SCOUTING, cause: 'experimentation' };
-  } else if (
-    agent.currentAction === 'tend_plot' &&
-    tileAfter &&
-    isFertileBiome(tileAfter.biome) &&
-    !agent.knownDiscoveries.includes(SKILL_AGRICULTURE_TEND) &&
-    prng.chance(0.06 * agent.traits.curiosity)
-  ) {
-    agent.knownDiscoveries.push(SKILL_AGRICULTURE_TEND);
-    outcome.discovery = { name: SKILL_AGRICULTURE_TEND, cause: 'experimentation' };
+  if (!experimentalLearning) {
+    if (
+      agent.currentAction === 'forage' &&
+      tileAfter?.biome === 'river_valley' &&
+      !agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING) &&
+      prng.chance(0.004 * agent.traits.curiosity)
+    ) {
+      agent.knownDiscoveries.push(SKILL_RIVER_FORAGING);
+      outcome.discovery = { name: SKILL_RIVER_FORAGING, cause: 'experimentation' };
+    } else if (
+      (season === 'autumn' || season === 'winter') &&
+      agent.inventoryFood >= 2.5 &&
+      !agent.knownDiscoveries.includes(SKILL_WINTER_CACHING) &&
+      prng.chance(0.003 * agent.traits.curiosity)
+    ) {
+      agent.knownDiscoveries.push(SKILL_WINTER_CACHING);
+      outcome.discovery = { name: SKILL_WINTER_CACHING, cause: 'experimentation' };
+    } else if (
+      agent.currentAction === 'explore' &&
+      tileAfter?.biome === 'coast' &&
+      !agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING) &&
+      prng.chance(0.004 * agent.traits.curiosity)
+    ) {
+      agent.knownDiscoveries.push(SKILL_COASTAL_SCOUTING);
+      outcome.discovery = { name: SKILL_COASTAL_SCOUTING, cause: 'experimentation' };
+    } else if (
+      agent.currentAction === 'tend_plot' &&
+      tileAfter &&
+      isFertileBiome(tileAfter.biome) &&
+      !agent.knownDiscoveries.includes(SKILL_AGRICULTURE_TEND) &&
+      prng.chance(0.06 * agent.traits.curiosity)
+    ) {
+      agent.knownDiscoveries.push(SKILL_AGRICULTURE_TEND);
+      outcome.discovery = { name: SKILL_AGRICULTURE_TEND, cause: 'experimentation' };
+    }
   }
 
   // Starvation & winter exposure hazard

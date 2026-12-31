@@ -102,6 +102,7 @@ export interface KnowledgeEntry {
   strength: number;
   origin: MethodOrigin;
   sourceAgentId?: string;
+  parentMethodKey?: string;
   /** Direct reporter who transmitted this claim (distinct from sourceAgentId which
    * preserves original-inventor/ancestor lineage at transmissionDepth >= 2). */
   reportedByAgentId?: string;
@@ -568,11 +569,26 @@ export function mergeTransmittedEntry(
 
   // MethodKey not present: add if room, else evict weakest entry.
   if (source.length >= maxEntries) {
-    let weakestIndex = 0;
-    for (let i = 1; i < source.length; i++) {
-      if (isWeakerEntry(source[i]!, source[weakestIndex]!)) weakestIndex = i;
+    // Never evict an independently verified entry to admit an unverified claim.
+    if (!incoming.independentlyVerified && source.every((e) => e.independentlyVerified)) {
+      return { entries: source, entry: source[0]! };
     }
-    const removed = source.splice(weakestIndex, 1)[0]!;
+    let weakestIndex = -1;
+    for (let i = 0; i < source.length; i++) {
+      if (!incoming.independentlyVerified && source[i]!.independentlyVerified) {
+        continue;
+      }
+      if (
+        weakestIndex === -1 ||
+        isWeakerEntry(source[i]!, source[weakestIndex]!)
+      ) {
+        weakestIndex = i;
+      }
+    }
+    if (weakestIndex === -1) {
+      return { entries: source, entry: source[0]! };
+    }
+    source.splice(weakestIndex, 1);
     source.push(incoming);
     return { entries: source, entry: incoming };
   }
@@ -856,9 +872,7 @@ export function createVariantMethod(
   }
   // Do NOT copy reportedByAgentId onto variants (local modifications must not
   // penalize the parent's teacher).
-  if (parentEntry.refinementDepth !== undefined) {
-    variant.refinementDepth = parentEntry.refinementDepth + 1;
-  }
+  variant.refinementDepth = (parentEntry.refinementDepth ?? 0) + 1;
   return variant;
 }
 

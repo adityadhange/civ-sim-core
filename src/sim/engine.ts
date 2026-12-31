@@ -11,13 +11,11 @@ import {
 import {
   maybeCreateVariantCandidate,
   observeNearbyPeers,
-  tryProvenanceTeach,
   verifyPendingEntry,
-  projectLegacyDiscoveries,
-} from './agents/provenance.js';
-import {
+  OBSERVE_COOLDOWN_TICKS,
   VERIFY_MIN_MATCH_TOLERANCE,
   VERIFY_RELATIVE_TOLERANCE,
+  type PublicObservationRecord,
 } from './agents/provenance.js';
 import {
   buildArtifactShadowInputs,
@@ -30,6 +28,7 @@ import {
   computeKnowledgeEvictionScore,
   decayKnowledgeEntries,
   deriveDomainKey,
+  deriveMethodKey,
   getLivingActiveMethodKeys,
   KNOWLEDGE_DECAY_FACTOR,
   KNOWLEDGE_MIN_STRENGTH,
@@ -126,6 +125,18 @@ export interface MultiResourceConservationTotals {
   tools: ConservationCheck;
 }
 
+interface PendingVerification {
+  agent: AgentState;
+  entry: KnowledgeEntry;
+  actualDelta: number;
+  context: ContextPredicate;
+}
+
+interface ShadowAfterTickResult {
+  publicObservation?: PublicObservationRecord;
+  pendingVerification?: PendingVerification;
+}
+
 export class SimulationEngine implements ISimulationEngine {
   private readonly config: WorldConfig;
   private readonly prng: PRNG;
@@ -150,6 +161,12 @@ export class SimulationEngine implements ISimulationEngine {
   private artifactsBroken = 0;
   private experimentAttempts = 0;
   private experimentDuds = 0;
+  private teachingCount = 0;
+  private warningCount = 0;
+  private observationCount = 0;
+  private verificationMatches = 0;
+  private verificationMismatches = 0;
+  private variantCount = 0;
   private artifactMassLedger: ArtifactMassLedger = createEmptyArtifactMassLedger();
   private agricultureEventsCount = 0;
   private knowledgeLossesCount = 0;
@@ -275,6 +292,12 @@ export class SimulationEngine implements ISimulationEngine {
       artifactsBroken: this.artifactsBroken,
       experimentAttempts: this.experimentAttempts,
       experimentDuds: this.experimentDuds,
+      teachingCount: this.teachingCount,
+      warningCount: this.warningCount,
+      observationCount: this.observationCount,
+      verificationMatches: this.verificationMatches,
+      verificationMismatches: this.verificationMismatches,
+      variantCount: this.variantCount,
       artifactMassLedger: this.artifactMassLedger,
       agricultureEventsCount: this.agricultureEventsCount,
       knowledgeLossesCount: this.knowledgeLossesCount,
@@ -319,7 +342,9 @@ export class SimulationEngine implements ISimulationEngine {
       living.length > 0
         ? living.reduce((s, a) => s + a.generation, 0) / living.length
         : 0;
-    const activeKnowledgeTypes = getActiveKnowledgeTypes(this.agents);
+    const activeKnowledgeTypes = getActiveKnowledgeTypes(this.agents, {
+      experimentalLearning: Boolean(this.config.experimentalLearning),
+    });
 
     const cachedFoodTotal = this.world.tiles.reduce(
       (s, t) => s + t.cachedFood,
@@ -419,6 +444,8 @@ export class SimulationEngine implements ISimulationEngine {
     stepWorldEcology(this.world, season);
 
     // Layer 2: Agent biology, bounded memory, skills, tools & Utility AI
+    const publicObservations: PublicObservationRecord[] = [];
+    const pendingVerifications: PendingVerification[] = [];
     for (const agent of this.agents) {
       if (!agent.alive) continue;
       const preTile = getTile(this.world, agent.x, agent.y);
@@ -513,7 +540,7 @@ export class SimulationEngine implements ISimulationEngine {
       }
 
       if (!outcome.died) {
-        this.applyShadowAfterTick(
+        const shadowResult = this.applyShadowAfterTick(
           agent,
           outcome,
           preTile,
@@ -524,6 +551,12 @@ export class SimulationEngine implements ISimulationEngine {
           preCachedFood,
           season
         );
+        if (shadowResult?.publicObservation) {
+          publicObservations.push(shadowResult.publicObservation);
+        }
+        if (shadowResult?.pendingVerification) {
+          pendingVerifications.push(shadowResult.pendingVerification);
+        }
       }
 
       if (outcome.trespassEvent) {
@@ -664,6 +697,7 @@ export class SimulationEngine implements ISimulationEngine {
     }
 
     // Layer 3: Directed social graphs, bilateral barter, sharing, theft, teaching, reproduction
+    const experimentalLearning = Boolean(this.config.experimentalLearning);
     const interactionEvents = resolveLocalInteractions(
       this.agents,
       this.world,
@@ -672,7 +706,8 @@ export class SimulationEngine implements ISimulationEngine {
       this.prng,
       this.nextAgentId,
       this.nextMemoryId,
-      this.ticksPerYear
+      this.ticksPerYear,
+      { experimentalLearning }
     );
     for (const evt of interactionEvents) {
       if (evt.newborn) {
@@ -719,7 +754,14 @@ export class SimulationEngine implements ISimulationEngine {
         cause: evt.cause,
       });
 
+      if (evt.type === 'discovery' && evt.cause.startsWith('m5_teach:')) {
+        this.teachingCount += 1;
+      } else if (evt.type === 'discovery' && evt.cause.startsWith('m5_warn:')) {
+        this.warningCount += 1;
+      }
+
       if (
+        !experimentalLearning &&
         evt.type === 'discovery' &&
         evt.cause.startsWith('transmitted_from:') &&
         evt.actorIds.length >= 2
@@ -728,8 +770,19 @@ export class SimulationEngine implements ISimulationEngine {
       }
     }
 
+    if (experimentalLearning) {
+      this.runProvenanceTick(
+        year,
+        season,
+        publicObservations,
+        pendingVerifications
+      );
+    }
+
     // Track knowledge mortality events (skills that vanish from all living agents)
-    const currentSkills = getActiveKnowledgeTypes(this.agents);
+    const currentSkills = getActiveKnowledgeTypes(this.agents, {
+      experimentalLearning,
+    });
     for (const prevSkill of this.previousActiveSkills) {
       if (!currentSkills.includes(prevSkill)) {
         this.knowledgeLossesCount += 1;
@@ -853,7 +906,7 @@ export class SimulationEngine implements ISimulationEngine {
     preCultivation: number,
     preCachedFood: number,
     season: Season
-  ): void {
+  ): ShadowAfterTickResult | null {
     this.ensureShadowState(agent);
     const baseFertility = preTile ? biomeBaseFertility(preTile.biome) : 0;
     const context = preTile
@@ -975,10 +1028,11 @@ export class SimulationEngine implements ISimulationEngine {
     agent.artifacts = aligned;
 
     // 2. Action outcome shadow recording.
-    if (!context) return;
+    if (!context) return null;
+    if (this.config.experimentalLearning) agent.context = context;
     const actionName = agent.currentAction;
     const primitive = mapActionToPrimitive(actionName);
-    if (!primitive || actionName === 'explore') return;
+    if (!primitive) return null;
 
     let delta: number | null = null;
     if (actionName === 'forage') {
@@ -994,13 +1048,29 @@ export class SimulationEngine implements ISimulationEngine {
     } else if (actionName === 'withdraw_cache') {
       delta = preCachedFood - (postTile?.cachedFood ?? preCachedFood);
     } else if (actionName === 'craft_tool') {
-      if (craftDudRecorded) return;
+      if (craftDudRecorded) {
+        const primaryArtifact = selectBestArtifactByProperty(
+          agent.artifacts ?? [],
+          actionName
+        );
+        const inputSignature = buildInputSignatureFromAction(
+          actionName,
+          primaryArtifact,
+          outcome.craftedTool ? outcome.craftedTool.tool.woodCost : undefined,
+          outcome.craftedTool ? outcome.craftedTool.tool.stoneCost : undefined
+        );
+        return {
+          publicObservation: {
+            actorId: agent.id,
+            action: primitive,
+            inputSignature,
+            observedSuccess: false,
+          },
+        };
+      }
       delta = outcome.craftedTool ? craftStability : 0;
     }
-    if (delta === null) return;
 
-    const success = delta > 0.001;
-    const expectedDelta = primitive === 'combine' ? 0.5 : 0.25;
     const primaryArtifact = selectBestArtifactByProperty(
       agent.artifacts ?? [],
       actionName
@@ -1011,6 +1081,41 @@ export class SimulationEngine implements ISimulationEngine {
       outcome.craftedTool ? outcome.craftedTool.tool.woodCost : undefined,
       outcome.craftedTool ? outcome.craftedTool.tool.stoneCost : undefined
     );
+    const success = delta !== null && delta > 0.001;
+    const publicObservation: PublicObservationRecord = {
+      actorId: agent.id,
+      action: primitive,
+      inputSignature,
+      observedSuccess: success,
+    };
+    if (actionName === 'explore' || delta === null) {
+      return { publicObservation };
+    }
+
+    const expectedDelta = primitive === 'combine' ? 0.5 : 0.25;
+    if (this.config.experimentalLearning) {
+      const methodKey = deriveMethodKey(primitive, inputSignature, context);
+      const taught = (agent.knowledge ?? []).find(
+        (entry) =>
+          entry.methodKey === methodKey &&
+          entry.origin === 'taught' &&
+          !entry.independentlyVerified &&
+          !entry.verificationResolved
+      );
+      if (taught) {
+        // Single-write verification: skip recordShadowKnowledge for this trial.
+        return {
+          publicObservation,
+          pendingVerification: {
+            agent,
+            entry: taught,
+            actualDelta: delta,
+            context,
+          },
+        };
+      }
+    }
+
     this.recordShadowKnowledge(
       agent,
       primitive,
@@ -1021,6 +1126,7 @@ export class SimulationEngine implements ISimulationEngine {
       success,
       success ? null : 'underperform'
     );
+    return { publicObservation };
   }
 
   private applyShadowTransmission(learnerId: string, teacherId: string): void {
@@ -1172,6 +1278,12 @@ export class SimulationEngine implements ISimulationEngine {
     this.artifactsBroken = frame.artifactsBroken;
     this.experimentAttempts = frame.experimentAttempts;
     this.experimentDuds = frame.experimentDuds;
+    this.teachingCount = frame.teachingCount;
+    this.warningCount = frame.warningCount;
+    this.observationCount = frame.observationCount;
+    this.verificationMatches = frame.verificationMatches;
+    this.verificationMismatches = frame.verificationMismatches;
+    this.variantCount = frame.variantCount;
     this.artifactMassLedger = cloneArtifactMassLedger(frame.artifactMassLedger);
     this.agricultureEventsCount = frame.agricultureEventsCount;
     this.knowledgeLossesCount = frame.knowledgeLossesCount;
@@ -1371,6 +1483,169 @@ export class SimulationEngine implements ISimulationEngine {
     };
   }
 
+  /** Read-only M5.3 provenance counters. Never mutates simulation state. */
+  public getProvenanceMetrics(): {
+    enabled: boolean;
+    teachingCount: number;
+    warningCount: number;
+    observationCount: number;
+    verificationMatches: number;
+    verificationMismatches: number;
+    variantCount: number;
+  } {
+    return {
+      enabled: Boolean(this.config.experimentalLearning),
+      teachingCount: this.teachingCount,
+      warningCount: this.warningCount,
+      observationCount: this.observationCount,
+      verificationMatches: this.verificationMatches,
+      verificationMismatches: this.verificationMismatches,
+      variantCount: this.variantCount,
+    };
+  }
+
+  /** Engine-tick M5.3 hooks: observation, single-write verification, variants. */
+  private runProvenanceTick(
+    year: number,
+    season: Season,
+    publicObservations: readonly PublicObservationRecord[],
+    pendingVerifications: readonly PendingVerification[]
+  ): void {
+    // Skip observers that are still inside the 30-tick observation cooldown.
+    const eligibleObservers = this.agents.filter(
+      (agent) =>
+        agent.alive &&
+        (agent.lastObserveTick === undefined ||
+          this.tick - agent.lastObserveTick >= OBSERVE_COOLDOWN_TICKS)
+    );
+    const buckets = new Map<number, AgentState[]>();
+    if (eligibleObservers.length > 0) {
+      for (const agent of this.agents) {
+        if (!agent.alive) continue;
+        const key = agent.y * this.world.width + agent.x;
+        const list = buckets.get(key);
+        if (list) list.push(agent);
+        else buckets.set(key, [agent]);
+      }
+    }
+
+    for (const observer of eligibleObservers) {
+      const candidates: AgentState[] = [];
+      const scanRadius = PERCEPTION_RADIUS + 1;
+      for (let dy = -scanRadius; dy <= scanRadius; dy++) {
+        for (let dx = -scanRadius; dx <= scanRadius; dx++) {
+          if (Math.abs(dx) + Math.abs(dy) > scanRadius) continue;
+          const nx = observer.x + dx;
+          const ny = observer.y + dy;
+          if (
+            nx < 0 ||
+            nx >= this.world.width ||
+            ny < 0 ||
+            ny >= this.world.height
+          ) {
+            continue;
+          }
+          const bucket = buckets.get(ny * this.world.width + nx);
+          if (!bucket) continue;
+          for (const peer of bucket) candidates.push(peer);
+        }
+      }
+      const obsResult = observeNearbyPeers(
+        observer,
+        candidates,
+        this.tick,
+        publicObservations,
+        {
+          experimentalLearning: true,
+          biomeClass: observer.context?.biomeClass,
+        }
+      );
+      if (obsResult.hintsWritten > 0) {
+        this.observationCount += obsResult.hintsWritten;
+        if (obsResult.newHints > 0) {
+          this.history.recordEvent({
+            tick: this.tick,
+            year,
+            season,
+            type: 'discovery',
+            actorIds: [observer.id],
+            location: { x: observer.x, y: observer.y },
+            summary: `${observer.id} observed ${obsResult.hintsWritten} nearby peer action(s)`,
+            cause: `m5_observe: observer=${observer.id}, hints=${obsResult.hintsWritten}`,
+          });
+        }
+      }
+    }
+
+    const aliveIds = new Set(
+      this.agents.filter((agent) => agent.alive).map((agent) => agent.id)
+    );
+    for (const pending of pendingVerifications) {
+      const agent = pending.agent;
+      if (!agent.alive) continue;
+      const entry = (agent.knowledge ?? []).find(
+        (candidate) =>
+          candidate.methodKey === pending.entry.methodKey &&
+          candidate.origin === 'taught' &&
+          !candidate.independentlyVerified &&
+          !candidate.verificationResolved
+      );
+      if (!entry) continue;
+      const tolerance = Math.max(
+        VERIFY_MIN_MATCH_TOLERANCE,
+        VERIFY_RELATIVE_TOLERANCE * Math.abs(entry.expectedDelta)
+      );
+      const result = verifyPendingEntry(
+        agent,
+        entry,
+        pending.actualDelta,
+        tolerance,
+        this.tick,
+        pending.context,
+        aliveIds,
+        this.nextMemoryId
+      );
+      if (!result.resolved) continue;
+      if (result.verified) this.verificationMatches += 1;
+      else this.verificationMismatches += 1;
+      this.history.recordEvent({
+        tick: this.tick,
+        year,
+        season,
+        type: 'discovery',
+        actorIds:
+          entry.reportedByAgentId !== undefined
+            ? [agent.id, entry.reportedByAgentId]
+            : [agent.id],
+        location: { x: agent.x, y: agent.y },
+        summary: `${agent.id} ${result.verified ? 'verified' : 'rejected'} method ${entry.methodKey}`,
+        cause: `m5_verify: method=${entry.methodKey}, result=${result.verified ? 'match' : 'mismatch'}, context=comparable`,
+      });
+    }
+
+    for (const agent of this.agents) {
+      if (!agent.alive) continue;
+      const result = maybeCreateVariantCandidate(
+        agent,
+        this.tick,
+        this.prng
+      );
+      if (result.variantEmitted && result.candidate) {
+        this.variantCount += 1;
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'discovery',
+          actorIds: [agent.id],
+          location: { x: agent.x, y: agent.y },
+          summary: `${agent.id} refined method ${result.candidate.methodKey}`,
+          cause: `m5_variant: parent=${result.candidate.parentMethodKey ?? 'none'}, child=${result.candidate.methodKey}, depth=${result.candidate.refinementDepth ?? 0}`,
+        });
+      }
+    }
+  }
+
   /** Read-only M5.2 experimentation & artifact mass conservation metrics. */
   public getExperimentationMetrics(): {
     enabled: boolean;
@@ -1422,70 +1697,6 @@ export class SimulationEngine implements ISimulationEngine {
       };
     };
 
-    // M5.3 provenance counters (accumulated only when experimentalLearning === true).
-    const provenance = {
-      teachingCount: 0,
-      warningCount: 0,
-      observationCount: 0,
-      verificationMatches: 0,
-      verificationMismatches: 0,
-      variantCount: 0,
-    };
-
-    // Run active provenance teaching after the per-agent tick loop when experimentalLearning.
-    if (Boolean(this.config.experimentalLearning)) {
-      // Teach eligible agent pairs within TEACH_DISTANCE with directional trust.
-      for (const teacher of this.agents) {
-        if (!teacher.alive) continue;
-        for (const learner of this.agents) {
-          if (!learner.alive || learner.id === teacher.id) continue;
-          const result = tryProvenanceTeach(teacher, learner, this.tick);
-          if (result.success) {
-            provenance.teachingCount += 1;
-          }
-        }
-      }
-
-      // Hint-only passive observation using spatial buckets (O(N), not O(N^2)).
-      for (const agent of this.agents) {
-        if (!agent.alive) continue;
-        const obsResult = observeNearbyPeers(agent, this.agents, this.tick);
-        provenance.observationCount += obsResult.hintsWritten;
-      }
-
-      // Single-write verification: run verifyPendingEntry on eligible unverified taught entries.
-      for (const agent of this.agents) {
-        if (!agent.alive) continue;
-        const knowledge = agent.knowledge ?? [];
-        for (let i = 0; i < knowledge.length; i++) {
-          const entry = knowledge[i];
-          if (entry.origin === 'taught' && !entry.independentlyVerified && !entry.verificationResolved) {
-            // Get the actual delta from a simulated trial (simplified: use observed meanDelta).
-            const actualDelta = entry.observed.meanDelta ?? entry.expectedDelta;
-            const tolerance = Math.max(
-              VERIFY_MIN_MATCH_TOLERANCE,
-              VERIFY_RELATIVE_TOLERANCE * Math.abs(entry.expectedDelta)
-            );
-            const vr = verifyPendingEntry(agent, entry, actualDelta, tolerance, this.tick);
-            if (vr.verified) {
-              provenance.verificationMatches += 1;
-            } else {
-              provenance.verificationMismatches += 1;
-            }
-          }
-        }
-      }
-
-      // Variant refinement candidates.
-      for (const agent of this.agents) {
-        if (!agent.alive) continue;
-        const varResult = maybeCreateVariantCandidate(agent, this.tick);
-        if (varResult.variantEmitted) {
-          provenance.variantCount += 1;
-        }
-      }
-    }
-
     return {
       enabled: Boolean(this.config.experimentalLearning),
       attempts: this.experimentAttempts,
@@ -1500,7 +1711,6 @@ export class SimulationEngine implements ISimulationEngine {
         wood: makeCheck('wood'),
         stone: makeCheck('stone'),
       },
-      ...provenance,
     };
   }
 }

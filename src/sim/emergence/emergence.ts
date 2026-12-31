@@ -1,4 +1,5 @@
 import type { AgentState } from '../agents/agent.js';
+import { projectLegacyDiscoveries } from '../agents/legacy-projection.js';
 import { derivePrimaryFocus } from '../agents/skills.js';
 import type { SettlementSnapshot } from '../contract.js';
 import type { WorldState } from '../world/world.js';
@@ -258,17 +259,33 @@ export function trackSettlementClusters(
   return { settlements, nextSettlementSeq: seq, newlyEstablishedIds, dissolvedIds };
 }
 
-export function getActiveKnowledgeTypes(agents: readonly AgentState[]): string[] {
+export function getActiveKnowledgeTypes(
+  agents: readonly AgentState[],
+  options?: { experimentalLearning?: boolean }
+): string[] {
   const known = new Set<string>();
-  for (const agent of agents) {
-    if (!agent.alive) continue;
-    for (const d of agent.knownDiscoveries) {
-      known.add(d);
+  if (options?.experimentalLearning === true) {
+    // Strict Law 5: derive legacy labels only from living agents' verified knowledge.
+    for (const agent of agents) {
+      if (agent.alive !== true) continue;
+      for (const d of projectLegacyDiscoveries(agent)) {
+        known.add(d);
+      }
+    }
+  } else {
+    for (const agent of agents) {
+      if (!agent.alive) continue;
+      for (const d of agent.knownDiscoveries) {
+        known.add(d);
+      }
     }
   }
-  return Array.from(known).sort();
+  return Array.from(known).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-export function countDistinctLivingDiscoveries(agents: readonly AgentState[]): number {
-  return getActiveKnowledgeTypes(agents).length;
+export function countDistinctLivingDiscoveries(
+  agents: readonly AgentState[],
+  options?: { experimentalLearning?: boolean }
+): number {
+  return getActiveKnowledgeTypes(agents, options).length;
 }
