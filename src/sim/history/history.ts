@@ -1,9 +1,11 @@
 import type { AgentState } from '../agents/agent.js';
+import { cloneKnowledgeEntry } from '../agents/knowledge.js';
 import type {
   HistoricalEvent,
   SettlementSnapshot,
   TelemetryPoint,
 } from '../contract.js';
+import type { ArtifactState } from '../world/materials.js';
 import type { WorldState } from '../world/world.js';
 
 export interface AnnualKeyframe {
@@ -14,6 +16,7 @@ export interface AnnualKeyframe {
   nextEventSeq: number;
   nextMemorySeq: number;
   nextToolSeq: number;
+  nextArtifactSeq: number;
   deathsStarvation: number;
   deathsAge: number;
   birthsCount: number;
@@ -48,6 +51,14 @@ export function cloneWorldState(world: WorldState): WorldState {
   };
 }
 
+function cloneArtifact(artifact: ArtifactState): ArtifactState {
+  return {
+    ...artifact,
+    inputMassBreakdown: { ...artifact.inputMassBreakdown },
+    properties: { ...artifact.properties },
+  };
+}
+
 export function cloneAgents(agents: AgentState[]): AgentState[] {
   return agents.map((a) => ({
     ...a,
@@ -62,6 +73,11 @@ export function cloneAgents(agents: AgentState[]): AgentState[] {
     memories: a.memories.map((m) => ({ ...m })),
     goodLiquidity: { ...a.goodLiquidity },
     plotHarvestStreak: a.plotHarvestStreak ? { ...a.plotHarvestStreak } : null,
+    knowledge: a.knowledge
+      ? a.knowledge.map((entry) => cloneKnowledgeEntry(entry))
+      : [],
+    peerHints: a.peerHints ? a.peerHints.map((hint) => ({ ...hint })) : [],
+    artifacts: a.artifacts ? a.artifacts.map((art) => cloneArtifact(art)) : [],
   }));
 }
 

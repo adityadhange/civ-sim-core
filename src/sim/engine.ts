@@ -6,7 +6,33 @@ import {
   stepAgentBiologyAndUtility,
   toAgentSnapshot,
   type AgentState,
+  type AgentTickOutcome,
 } from './agents/agent.js';
+import {
+  buildArtifactShadowInputs,
+  buildContextPredicate,
+  buildInputSignatureFromAction,
+  mapActionToPrimitive,
+} from './agents/m5-bridge.js';
+import {
+  cloneKnowledgeEntry,
+  computeKnowledgeEvictionScore,
+  decayKnowledgeEntries,
+  deriveDomainKey,
+  getLivingActiveMethodKeys,
+  KNOWLEDGE_DECAY_FACTOR,
+  KNOWLEDGE_MIN_STRENGTH,
+  MAX_KNOWLEDGE_ENTRIES,
+  recordKnowledgeOutcome,
+  recordMetaKnowledge,
+  transmitKnowledge,
+  type ActionPrimitive,
+  type ContextPredicate,
+  type FailureClass,
+  type InputSignature,
+  type KnowledgeEntry,
+  type MetaKnowledgeEntry,
+} from './agents/knowledge.js';
 import { recordMemory } from './agents/memory.js';
 import {
   computeSpecializationIndex,
@@ -35,12 +61,20 @@ import { resolveLocalInteractions } from './interactions/interactions.js';
 import { isLocallyOstracizedByPeers } from './interactions/norms.js';
 import { createPRNG, type PRNG } from './prng.js';
 import {
+  biomeBaseFertility,
   createWorld,
+  getTile,
   isWalkableBiome,
   stepWorldEcology,
   type ResourceLedger,
+  type TileState,
   type WorldState,
 } from './world/world.js';
+import {
+  combineMaterialsToArtifact,
+  DEFAULT_MATERIAL_REGISTRY,
+  type ArtifactState,
+} from './world/materials.js';
 
 const SEASONS: readonly Season[] = ['spring', 'summer', 'autumn', 'winter'];
 
@@ -78,6 +112,7 @@ export class SimulationEngine implements ISimulationEngine {
   private nextAgentSeq = 1;
   private nextMemorySeq = 1;
   private nextToolSeq = 1;
+  private nextArtifactSeq = 1;
   private deathsStarvation = 0;
   private deathsAge = 0;
   private birthsCount = 0;
@@ -197,6 +232,7 @@ export class SimulationEngine implements ISimulationEngine {
       nextEventSeq: this.history.nextEventSeq,
       nextMemorySeq: this.nextMemorySeq,
       nextToolSeq: this.nextToolSeq,
+      nextArtifactSeq: this.nextArtifactSeq,
       deathsStarvation: this.deathsStarvation,
       deathsAge: this.deathsAge,
       birthsCount: this.birthsCount,
@@ -350,6 +386,12 @@ export class SimulationEngine implements ISimulationEngine {
     // Layer 2: Agent biology, bounded memory, skills, tools & Utility AI
     for (const agent of this.agents) {
       if (!agent.alive) continue;
+      const preTile = getTile(this.world, agent.x, agent.y);
+      const preFood = agent.inventoryFood;
+      const preWood = agent.inventoryWood;
+      const preStone = agent.inventoryStone;
+      const preCultivation = preTile?.cultivation ?? 0;
+      const preCachedFood = preTile?.cachedFood ?? 0;
       const outcome = stepAgentBiologyAndUtility(
         agent,
         this.world,
@@ -361,6 +403,20 @@ export class SimulationEngine implements ISimulationEngine {
         this.nextToolId,
         this.agents
       );
+
+      if (!outcome.died) {
+        this.applyShadowAfterTick(
+          agent,
+          outcome,
+          preTile,
+          preFood,
+          preWood,
+          preStone,
+          preCultivation,
+          preCachedFood,
+          season
+        );
+      }
 
       if (outcome.trespassEvent) {
         this.trespassEventsCount += 1;
@@ -512,6 +568,7 @@ export class SimulationEngine implements ISimulationEngine {
     );
     for (const evt of interactionEvents) {
       if (evt.newborn) {
+        this.ensureShadowState(evt.newborn);
         this.agents.push(evt.newborn);
         this.birthsCount += 1;
       }
@@ -553,6 +610,14 @@ export class SimulationEngine implements ISimulationEngine {
         summary: evt.summary,
         cause: evt.cause,
       });
+
+      if (
+        evt.type === 'discovery' &&
+        evt.cause.startsWith('transmitted_from:') &&
+        evt.actorIds.length >= 2
+      ) {
+        this.applyShadowTransmission(evt.actorIds[0]!, evt.actorIds[1]!);
+      }
     }
 
     // Track knowledge mortality events (skills that vanish from all living agents)
@@ -570,6 +635,15 @@ export class SimulationEngine implements ISimulationEngine {
       for (const agent of this.agents) {
         if (agent.alive) {
           decayUnusedSkills(agent.skills, agent.usedSkillsThisSeason);
+          if (agent.knowledge && agent.knowledge.length > 0) {
+            agent.knowledge = decayKnowledgeEntries(
+              agent.knowledge,
+              KNOWLEDGE_DECAY_FACTOR,
+              KNOWLEDGE_MIN_STRENGTH,
+              this.tick,
+              this.ticksPerYear
+            );
+          }
           for (const g of ['food', 'wood', 'stone'] as const) {
             agent.goodLiquidity[g] =
               0.97 * agent.goodLiquidity[g] + 0.03 * baseLiquidity[g];
@@ -630,6 +704,294 @@ export class SimulationEngine implements ISimulationEngine {
     }
   }
 
+  private ensureShadowState(agent: AgentState): void {
+    if (!agent.knowledge) agent.knowledge = [];
+    if (!agent.peerHints) agent.peerHints = [];
+    if (!agent.artifacts) agent.artifacts = [];
+  }
+
+  private recordShadowKnowledge(
+    agent: AgentState,
+    action: ActionPrimitive,
+    inputSignature: InputSignature,
+    context: ContextPredicate,
+    expectedDelta: number,
+    observedDelta: number,
+    success: boolean,
+    failureClass: FailureClass | null
+  ): void {
+    const result = recordKnowledgeOutcome(agent.knowledge ?? [], {
+      action,
+      inputSignature,
+      context,
+      expectedDelta,
+      observedDelta,
+      success,
+      origin: 'self_experiment',
+      failureClass,
+      tick: this.tick,
+      ticksPerYear: this.ticksPerYear,
+    });
+    agent.knowledge = result.entries;
+  }
+
+  private applyShadowAfterTick(
+    agent: AgentState,
+    outcome: AgentTickOutcome,
+    preTile: TileState | undefined,
+    preFood: number,
+    preWood: number,
+    preStone: number,
+    preCultivation: number,
+    preCachedFood: number,
+    season: Season
+  ): void {
+    this.ensureShadowState(agent);
+    const baseFertility = preTile ? biomeBaseFertility(preTile.biome) : 0;
+    const context = preTile
+      ? buildContextPredicate(preTile, baseFertility, season)
+      : null;
+    const postTile = getTile(this.world, agent.x, agent.y) ?? preTile;
+
+    let craftDudRecorded = false;
+    let craftStability = outcome.craftedTool ? 0.5 : 0;
+    const dudShadowIds = new Set<string>();
+
+    // 1. Artifact shadow sync (pure: never touches world.ledger).
+    if (outcome.craftedTool) {
+      const tool = outcome.craftedTool.tool;
+      const shadowId = `shadow_${tool.id}`;
+      const inputs = buildArtifactShadowInputs(tool.woodCost, tool.stoneCost);
+      if (inputs.length > 0) {
+        this.nextArtifactSeq += 1;
+        const combined = combineMaterialsToArtifact(
+          inputs,
+          {},
+          agent.skills.crafting,
+          DEFAULT_MATERIAL_REGISTRY,
+          shadowId,
+          this.tick
+        );
+        craftStability = combined.isDud ? 0 : combined.stability;
+        if (combined.artifact) {
+          agent.artifacts = (agent.artifacts ?? []).filter(
+            (a) => a.id !== shadowId
+          );
+          agent.artifacts.push(combined.artifact);
+        } else {
+          dudShadowIds.add(shadowId);
+          craftDudRecorded = true;
+          if (context) {
+            const sig = buildInputSignatureFromAction(
+              'craft_tool',
+              null,
+              tool.woodCost,
+              tool.stoneCost
+            );
+            this.recordShadowKnowledge(
+              agent,
+              'combine',
+              sig,
+              context,
+              0.5,
+              0,
+              false,
+              'waste'
+            );
+          }
+        }
+      }
+    }
+
+    if (outcome.brokenTools) {
+      for (const bt of outcome.brokenTools) {
+        const shadowId = `shadow_${bt.id}`;
+        if (agent.artifacts) {
+          agent.artifacts = agent.artifacts.filter((a) => a.id !== shadowId);
+        }
+        if (context) {
+          const sig = buildInputSignatureFromAction(
+            'craft_tool',
+            null,
+            bt.woodCost,
+            bt.stoneCost
+          );
+          this.recordShadowKnowledge(
+            agent,
+            'apply',
+            sig,
+            context,
+            0.5,
+            -1,
+            false,
+            'breakage'
+          );
+        }
+      }
+    }
+
+    const existingById = new Map<string, ArtifactState>();
+    for (const art of agent.artifacts ?? []) existingById.set(art.id, art);
+    const aligned: ArtifactState[] = [];
+    for (const tool of agent.tools) {
+      const shadowId = `shadow_${tool.id}`;
+      if (dudShadowIds.has(shadowId)) continue;
+      const existing = existingById.get(shadowId);
+      if (existing) {
+        if (Number.isFinite(tool.durability)) {
+          existing.durability = tool.durability;
+        }
+        aligned.push(existing);
+      } else {
+        const inputs = buildArtifactShadowInputs(tool.woodCost, tool.stoneCost);
+        if (inputs.length > 0) {
+          this.nextArtifactSeq += 1;
+          const combined = combineMaterialsToArtifact(
+            inputs,
+            {},
+            agent.skills.crafting,
+            DEFAULT_MATERIAL_REGISTRY,
+            shadowId,
+            this.tick
+          );
+          if (combined.artifact) aligned.push(combined.artifact);
+        }
+      }
+    }
+    agent.artifacts = aligned;
+
+    // 2. Action outcome shadow recording.
+    if (!context) return;
+    const actionName = agent.currentAction;
+    const primitive = mapActionToPrimitive(actionName);
+    if (!primitive || actionName === 'explore') return;
+
+    let delta: number | null = null;
+    if (actionName === 'forage') {
+      delta = agent.inventoryFood - preFood;
+    } else if (actionName === 'gather_wood') {
+      delta = agent.inventoryWood - preWood;
+    } else if (actionName === 'gather_stone') {
+      delta = agent.inventoryStone - preStone;
+    } else if (actionName === 'tend_plot') {
+      delta = ((postTile?.cultivation ?? preCultivation) - preCultivation) * 5;
+    } else if (actionName === 'store_cache') {
+      delta = (postTile?.cachedFood ?? preCachedFood) - preCachedFood;
+    } else if (actionName === 'withdraw_cache') {
+      delta = preCachedFood - (postTile?.cachedFood ?? preCachedFood);
+    } else if (actionName === 'craft_tool') {
+      if (craftDudRecorded) return;
+      delta = outcome.craftedTool ? craftStability : 0;
+    }
+    if (delta === null) return;
+
+    const success = delta > 0.001;
+    const expectedDelta = primitive === 'combine' ? 0.5 : 0.25;
+    const primaryArtifact = (agent.artifacts ?? [])[0] ?? null;
+    const inputSignature = buildInputSignatureFromAction(
+      actionName,
+      primaryArtifact,
+      outcome.craftedTool ? outcome.craftedTool.tool.woodCost : undefined,
+      outcome.craftedTool ? outcome.craftedTool.tool.stoneCost : undefined
+    );
+    this.recordShadowKnowledge(
+      agent,
+      primitive,
+      inputSignature,
+      context,
+      expectedDelta,
+      delta,
+      success,
+      success ? null : 'underperform'
+    );
+  }
+
+  private applyShadowTransmission(learnerId: string, teacherId: string): void {
+    const learner = this.agents.find((a) => a.id === learnerId);
+    const teacher = this.agents.find((a) => a.id === teacherId);
+    if (!learner || !teacher) return;
+    this.ensureShadowState(learner);
+
+    let best: KnowledgeEntry | null = null;
+    const teacherKnowledge = teacher.knowledge ?? [];
+    for (const entry of teacherKnowledge) {
+      if (entry.valence <= 0 || entry.strength <= 0) continue;
+      if (
+        !best ||
+        entry.strength > best.strength ||
+        (entry.strength === best.strength &&
+          entry.confidence > best.confidence) ||
+        (entry.strength === best.strength &&
+          entry.confidence === best.confidence &&
+          entry.methodKey < best.methodKey)
+      ) {
+        best = entry;
+      }
+    }
+    if (!best) return;
+
+    const trust = learner.trust[teacher.id] ?? 0.3;
+    const copy = transmitKnowledge(
+      best,
+      trust,
+      learner.traits.curiosity,
+      this.tick,
+      undefined,
+      0,
+      teacher.id
+    );
+
+    const list = (learner.knowledge ?? []).slice();
+    const existingIndex = list.findIndex(
+      (e) => e.methodKey === copy.methodKey
+    );
+    if (existingIndex >= 0) {
+      const existing = list[existingIndex]!;
+      if (copy.confidence > existing.confidence) {
+        list[existingIndex] = copy;
+      }
+    } else {
+      while (list.length >= MAX_KNOWLEDGE_ENTRIES) {
+        let weakestIndex = 0;
+        for (let i = 1; i < list.length; i++) {
+          const a = list[i]!;
+          const b = list[weakestIndex]!;
+          const scoreA = computeKnowledgeEvictionScore(a);
+          const scoreB = computeKnowledgeEvictionScore(b);
+          if (
+            scoreA < scoreB ||
+            (scoreA === scoreB &&
+              (a.createdTick < b.createdTick ||
+                (a.createdTick === b.createdTick &&
+                  a.methodKey < b.methodKey)))
+          ) {
+            weakestIndex = i;
+          }
+        }
+        list.splice(weakestIndex, 1);
+      }
+      list.push(copy);
+    }
+    learner.knowledge = list;
+
+    const domainKey = deriveDomainKey(best.action, best.inputSignature);
+    learner.peerHints = recordMetaKnowledge(learner.peerHints ?? [], {
+      peerId: teacher.id,
+      domainKey,
+      perceivedReliability: clamp(best.confidence, 0, 1),
+      observedTick: this.tick,
+      strength: 1,
+    });
+  }
+
+  private cloneShadowArtifact(art: ArtifactState): ArtifactState {
+    return {
+      ...art,
+      inputMassBreakdown: { ...art.inputMassBreakdown },
+      properties: { ...art.properties },
+    };
+  }
+
   public getSnapshot(): WorldSnapshot {
     return {
       seed: this.config.seed,
@@ -686,6 +1048,7 @@ export class SimulationEngine implements ISimulationEngine {
     this.history.nextEventSeq = frame.nextEventSeq;
     this.nextMemorySeq = frame.nextMemorySeq;
     this.nextToolSeq = frame.nextToolSeq;
+    this.nextArtifactSeq = frame.nextArtifactSeq;
     this.deathsStarvation = frame.deathsStarvation;
     this.deathsAge = frame.deathsAge;
     this.birthsCount = frame.birthsCount;
@@ -824,4 +1187,89 @@ export class SimulationEngine implements ISimulationEngine {
   public getInternalWorld(): WorldState {
     return this.world;
   }
+
+  /** Read-only shadow readout: strictly living carriers only (Law 5). */
+  public getShadowLivingMethodKeys(): string[] {
+    return getLivingActiveMethodKeys(this.agents);
+  }
+
+  /** Deterministic serialized view of all agents' shadow state for rewind checks. */
+  public getShadowStateDigest(): {
+    nextArtifactSeq: number;
+    agents: Array<{
+      id: string;
+      alive: boolean;
+      knowledge: KnowledgeEntry[];
+      peerHints: MetaKnowledgeEntry[];
+      artifacts: ArtifactState[];
+    }>;
+  } {
+    return {
+      nextArtifactSeq: this.nextArtifactSeq,
+      agents: this.agents.map((agent) => ({
+        id: agent.id,
+        alive: agent.alive,
+        knowledge: (agent.knowledge ?? []).map((entry) =>
+          cloneKnowledgeEntry(entry)
+        ),
+        peerHints: (agent.peerHints ?? []).map((hint) => ({ ...hint })),
+        artifacts: (agent.artifacts ?? []).map((art) =>
+          this.cloneShadowArtifact(art)
+        ),
+      })),
+    };
+  }
+
+  /** Measures real serialized keyframe JSON sizes for Decision 6 monitoring. */
+  public getKeyframeStats(): {
+    count: number;
+    totalEstimatedJsonBytes: number;
+    maxKeyframeBytes: number;
+    avgAgentShadowBytes: number;
+  } {
+    const frames = Array.from(this.history.keyframes.values());
+    let totalEstimatedJsonBytes = 0;
+    let maxKeyframeBytes = 0;
+    let shadowBytesSum = 0;
+    let agentCount = 0;
+    for (const frame of frames) {
+      const bytes = utf8ByteLength(JSON.stringify(frame));
+      totalEstimatedJsonBytes += bytes;
+      if (bytes > maxKeyframeBytes) maxKeyframeBytes = bytes;
+      for (const agent of frame.agents) {
+        shadowBytesSum += utf8ByteLength(
+          JSON.stringify({
+            knowledge: agent.knowledge ?? [],
+            peerHints: agent.peerHints ?? [],
+            artifacts: agent.artifacts ?? [],
+          })
+        );
+        agentCount += 1;
+      }
+    }
+    return {
+      count: frames.length,
+      totalEstimatedJsonBytes,
+      maxKeyframeBytes,
+      avgAgentShadowBytes: agentCount > 0 ? shadowBytesSum / agentCount : 0,
+    };
+  }
+}
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
