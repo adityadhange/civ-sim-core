@@ -272,3 +272,21 @@ These are the only discovery paths in the engine:
 - **Bias against knowledge retention**: 4 hardcoded discoveries plus 30-memory cap and 3% decay mean knowledge loss events occur when all carriers die. Teaching requires trust `>= 0.3`, so isolated or ostracized lineages lose knowledge.
 - **Bias around property**: markers decay in ~8 simulated years (from 1.0 at 0.00035 per tick), caches spoil slower than carried food, and trespass enforcement needs a nearby witness or owner. Property is therefore strongest in dense, occupied settlements.
 - **Migration note to M5**: M5 (Generalized Learning, Experiential Knowledge & Property-Based Experimentation) will replace the 4 hardcoded discovery paths and fixed skill keys with generalized learning and experiential knowledge, and replace fixed property/claim assumptions with property-based experimentation. The constants above are the baseline that M5 must preserve or deliberately supersede.
+
+## M5.4 Assumptions & Verified Limits (Appendix)
+
+- **Hint-Only Observation**: `observeNearbyPeers` creates ZERO `KnowledgeEntry` records; only `peerHints` via `recordMetaKnowledge()` are updated. Directional trust `>= 0.30` required for teaching; reverse trust alone cannot authorize a hostile teacher. Ostracism & dead-agent guards enforced. `MAX_OBSERVATIONS_PER_OBSERVER_PER_TICK = 2` per tick.
+
+- **Optional `refinementDepth?`**: Default `0` in logic so existing `KnowledgeEntry` literals remain type-compatible. Incremented by `createVariantMethod()`, copied unchanged by `transmitKnowledge()` only when defined. Protects verified entries from overwrite via `mergeTransmittedEntry()`.
+
+- **Option A Cause Prefixes**: `HistoricalEvent.type` union (11 literals: `birth|death|discovery|trade|conflict|migration|catalyst|craft|agriculture|norm|settlement`) completely UNCHANGED in v0.5.0. Structured `HistoricalEvent.cause` prefixes used: `m5_experiment:`, `m5_dud:`, `m5_teach:`, `m5_observe:`, `m5_verify:`, `m5_warn:`, `m5_variant:`. No new `HistoricalEvent.type` literals added.
+
+- **100-Year Keyframe Footprint**: Empirical measurement via `getKeyframeStats()` on Seeds `42` & `303` at 100 years shows keyframe MB within RFC budget `< 120 MB` worst case when `experimentalLearning: false`. With `experimentalLearning: true`, keyframe growth bounded by per-agent cognitive caps (`MAX_KNOWLEDGE_ENTRIES = 24`, `MAX_PEER_HINTS = 12`) and O(1) Welford stats. Stripping deferred unless JSON footprint exceeds budget.
+
+- **Single-Write Verification Invariant**: `verifyPendingEntry` runs exactly once per unverified `taught` entry per tick. `verificationResolved = true` prevents double-counting/re-penalizing trust. First comparable match sets `independentlyVerified = true`, `observed.count === 1`, `attemptCount === 1`, `successCount === 1`, and bumps `trust[reportedByAgentId]` by `+0.04`. Mismatch cuts `trust[reportedByAgentId]` by `-0.10`.
+
+- **Law 5 Instant Loss**: Killing all living carriers of a `methodKey` immediately empties both `getLivingActiveMethodKeys()` and `projectLegacyDiscoveries / getActiveKnowledgeTypes` on the same tick. Zero ghost provenance resurrection from dead agents, corpses, caches, plots, or tools.
+
+- **M5.2 Loss-Key Union Fix**: `applyExpWearAndSalvage` now uses `Array.from(new Set([...Object.keys(wearRes.scrap), ...Object.keys(wearRes.loss)])).sort(...)` instead of `Object.keys(wearRes.scrap).sort()` to account for material keys present in `loss` but absent from `scrap`.
+
+- **Experimental Learning Default**: `DEFAULT_WORLD_CONFIG.experimentalLearning` remains `false` for `v0.5.0`. A/B sweep of `experimentalLearning: false` vs `true` across 20-seed Y10 survival, winter survival, and 100-year keyframe MB/runtime numbers reported in the M5.4 final report. Default flag flip to `true` requires explicit sign-off per criteria in §7.2 of `docs/M5-4-EXPERIMENTS-PLAN.md`.
