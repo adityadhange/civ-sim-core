@@ -43,8 +43,35 @@ import {
   type ToolItem,
   type ToolKind,
 } from './tools.js';
-import type { KnowledgeEntry, MetaKnowledgeEntry } from './knowledge.js';
-import type { ArtifactState } from '../world/materials.js';
+import {
+  applyArtifactWear,
+  carriedSpoilageRate,
+  cultivationCoefficient,
+  DEFAULT_MATERIAL_REGISTRY,
+  extractStoneCoefficient,
+  extractWoodCoefficient,
+  forageCoefficient,
+  movementEnergyCoefficient,
+  type ArtifactState,
+} from '../world/materials.js';
+import {
+  computeKnowledgeUtilityModifier,
+  DESPERATION_EXPERIMENT_CHANCE,
+  evaluateExperimentGate,
+  executeCombineExperiment,
+  ROUTINE_EXPERIMENT_CHANCE,
+  selectBestArtifactByProperty,
+  selectExperimentCandidate,
+} from './experimentation.js';
+import {
+  recordKnowledgeOutcome,
+  type KnowledgeEntry,
+  type MetaKnowledgeEntry,
+} from './knowledge.js';
+import {
+  buildContextPredicate,
+  buildInputSignatureFromAction,
+} from './m5-bridge.js';
 
 export const PERCEPTION_RADIUS = 4;
 export const BASE_MAX_INVENTORY_FOOD = 8.0;
@@ -97,6 +124,7 @@ export interface AgentState {
   knowledge?: KnowledgeEntry[];
   peerHints?: MetaKnowledgeEntry[];
   artifacts?: ArtifactState[];
+  lastExperimentTick?: number;
 }
 
 export const BASE_GOOD_LIQUIDITY = { food: 0.25, wood: 0.20, stone: 0.15 } as const;
@@ -204,6 +232,7 @@ export function createAgent(
     knowledge: [],
     peerHints: [],
     artifacts: [],
+    lastExperimentTick: -50,
   };
 }
 
@@ -594,6 +623,19 @@ export interface AgentTickOutcome {
     utility: number;
     normRespect: number;
   };
+  experimentEvent?: {
+    isDud: boolean;
+    stability: number;
+    isDesperation: boolean;
+    consumedMass: Record<string, number>;
+    methodKey: string;
+    artifactId?: string;
+  };
+  brokenExperimentalArtifacts?: Array<{
+    artifact: ArtifactState;
+    salvaged: Record<string, number>;
+    lost: Record<string, number>;
+  }>;
 }
 
 function reinforcePlotClaim(
@@ -667,7 +709,9 @@ export function stepAgentBiologyAndUtility(
   prng: PRNG,
   nextMemoryId: () => string,
   nextToolId: () => string = () => `tool_tmp_${tick}`,
-  allAgents: readonly AgentState[] = []
+  allAgents: readonly AgentState[] = [],
+  experimentalLearning = false,
+  nextExpArtifactId?: () => string
 ): AgentTickOutcome {
   const outcome: AgentTickOutcome = {};
   if (!agent.alive) return outcome;
@@ -680,11 +724,21 @@ export function stepAgentBiologyAndUtility(
   agent.hunger = clamp(agent.hunger + 1.15 * winterPenalty, 0, 100);
   agent.energy = clamp(agent.energy - 0.3, 0, 100);
 
-  // winter_caching halves carried-food spoilage
+  // winter_caching (or insulated experimental artifact) reduces carried-food spoilage
   if (agent.inventoryFood > 0) {
-    const spoilageRate = agent.knownDiscoveries.includes(SKILL_WINTER_CACHING)
+    let spoilageRate = agent.knownDiscoveries.includes(SKILL_WINTER_CACHING)
       ? 0.00125
       : 0.0025;
+    if (experimentalLearning) {
+      const bestInsulated = selectBestArtifactByProperty(
+        agent.artifacts ?? [],
+        'carried_spoilage',
+        { experimentalOnly: true }
+      );
+      if (bestInsulated) {
+        spoilageRate = Math.min(spoilageRate, carriedSpoilageRate(bestInsulated));
+      }
+    }
     const spoiled = Math.min(agent.inventoryFood, agent.inventoryFood * spoilageRate);
     agent.inventoryFood = clamp(agent.inventoryFood - spoiled, 0, maxInv);
     world.ledger.decayedFood += spoiled;
@@ -699,6 +753,34 @@ export function stepAgentBiologyAndUtility(
   const foodSecure = agent.hunger < 48 && agent.inventoryFood >= 3.8;
   const autumnCaution = season === 'autumn' && agent.inventoryFood < 6.0 ? 0.2 : 1.0;
 
+  const expContext =
+    experimentalLearning && currentTile
+      ? buildContextPredicate(
+          currentTile,
+          biomeBaseFertility(currentTile.biome),
+          season
+        )
+      : null;
+
+  const knowledgeMult = (actionName: string, primitive: 'gather' | 'tend'): number => {
+    if (!experimentalLearning || !expContext) return 1;
+    const primaryArt = selectBestArtifactByProperty(
+      agent.artifacts ?? [],
+      actionName,
+      { experimentalOnly: true }
+    );
+    const sig = buildInputSignatureFromAction(actionName, primaryArt);
+    const mod = computeKnowledgeUtilityModifier(
+      agent.knowledge ?? [],
+      primitive,
+      sig,
+      expContext,
+      agent.traits.riskTolerance,
+      tick
+    );
+    return clamp(1 + mod, 0.35, 1.4);
+  };
+
   const eatScore = agent.inventoryFood > 0.2 ? (agent.hunger / 100) * 1.45 : 0;
   const restScore =
     ((100 - agent.energy) / 100) * 1.15 + (agent.health < 60 ? 0.25 : 0);
@@ -706,7 +788,8 @@ export function stepAgentBiologyAndUtility(
     currentTile && currentTile.foodStock > 0.3 && agent.inventoryFood < maxInv
       ? Math.min(1, currentTile.foodStock / 10) *
         (0.5 + (1 - agent.inventoryFood / maxInv) * 0.7) *
-        (1 + 0.55 * agent.skills.foraging)
+        (1 + 0.55 * agent.skills.foraging) *
+        knowledgeMult('forage', 'gather')
       : 0;
   const moveScore =
     0.35 +
@@ -722,7 +805,8 @@ export function stepAgentBiologyAndUtility(
           (agent.tools.length === 0 ? 0.35 : 0.08)) *
         (1 + 0.55 * agent.skills.woodcutting) *
         (season === 'winter' ? 0.25 : 1.0) *
-        autumnCaution
+        autumnCaution *
+        knowledgeMult('gather_wood', 'gather')
       : 0;
 
   const gatherStoneScore =
@@ -734,7 +818,8 @@ export function stepAgentBiologyAndUtility(
           (agent.inventoryWood >= 0.8 && agent.tools.length < 2 ? 0.38 : 0.08)) *
         (1 + 0.55 * agent.skills.mining) *
         (season === 'winter' ? 0.2 : 1.0) *
-        autumnCaution
+        autumnCaution *
+        knowledgeMult('gather_stone', 'gather')
       : 0;
 
   const craftCandidate = foodSecure ? selectCraftCandidate(agent, currentTile) : null;
@@ -776,7 +861,8 @@ export function stepAgentBiologyAndUtility(
           (hasHoe ? 0.18 : 0) +
           agent.traits.curiosity * 0.14) *
         (1 + 0.55 * agent.skills.farming) *
-        autumnCaution
+        autumnCaution *
+        knowledgeMult('tend_plot', 'tend')
       : 0;
 
   // Memory-backed property cache affordances (no ownership locks)
@@ -841,6 +927,35 @@ export function stepAgentBiologyAndUtility(
       ? 0.5 + trespassUtility * 0.5
       : 0;
 
+  let expCandidate: ReturnType<typeof selectExperimentCandidate> = null;
+  let experimentScore = 0;
+  if (experimentalLearning) {
+    const expGate = evaluateExperimentGate(agent, season, tick);
+    if (expGate !== null) {
+      const expProb =
+        expGate === 'routine'
+          ? ROUTINE_EXPERIMENT_CHANCE * (0.4 + 0.6 * agent.traits.curiosity)
+          : DESPERATION_EXPERIMENT_CHANCE * (0.3 + 0.7 * agent.traits.riskTolerance);
+      if (prng.chance(expProb)) {
+        expCandidate = selectExperimentCandidate(
+          agent,
+          currentTile,
+          season,
+          expGate,
+          DEFAULT_MATERIAL_REGISTRY,
+          prng,
+          tick
+        );
+        if (expCandidate !== null) {
+          experimentScore =
+            expGate === 'desperation' && currentTile && currentTile.foodStock < 1.0
+              ? 0.9
+              : 0.85;
+        }
+      }
+    }
+  }
+
   // Select highest-utility action
   type ActionChoice =
     | 'eat'
@@ -853,6 +968,7 @@ export function stepAgentBiologyAndUtility(
     | 'store_cache'
     | 'withdraw_cache'
     | 'trespass'
+    | 'experiment'
     | 'explore';
 
   let bestAction: ActionChoice = 'explore';
@@ -902,10 +1018,64 @@ export function stepAgentBiologyAndUtility(
     bestAction = 'trespass';
     bestUtility = trespassScore;
   }
+  if (experimentScore > bestUtility && expCandidate !== null) {
+    bestAction = 'experiment';
+    bestUtility = experimentScore;
+  }
 
   const recordBreak = (tool: ToolItem): void => {
     if (!outcome.brokenTools) outcome.brokenTools = [];
     outcome.brokenTools.push(tool);
+  };
+
+  const applyExpWearAndSalvage = (
+    expArt: ArtifactState,
+    loadIntensity: number
+  ): void => {
+    const wearRes = applyArtifactWear(expArt, loadIntensity, agent.skills.crafting);
+    const list = agent.artifacts ?? [];
+    const idx = list.findIndex((a) => a.id === expArt.id);
+    if (!wearRes.broken) {
+      if (idx !== -1) list[idx] = wearRes.artifact;
+      return;
+    }
+
+    if (idx !== -1) list.splice(idx, 1);
+    const salvaged: Record<string, number> = {};
+    const lost: Record<string, number> = {};
+    const keys = Object.keys(wearRes.scrap).sort();
+    for (const mat of keys) {
+      const scrapQty = wearRes.scrap[mat] ?? 0;
+      const baseLoss = wearRes.loss[mat] ?? 0;
+      let recovered = 0;
+      if (mat === 'food') {
+        const capRoom = Math.max(0, maxInv - agent.inventoryFood);
+        recovered = Math.min(scrapQty, capRoom);
+        agent.inventoryFood += recovered;
+        world.ledger.consumedFood -= recovered;
+      } else if (mat === 'wood') {
+        const capRoom = Math.max(0, MAX_INVENTORY_WOOD - agent.inventoryWood);
+        recovered = Math.min(scrapQty, capRoom);
+        agent.inventoryWood += recovered;
+        world.ledger.consumedWood -= recovered;
+      } else if (mat === 'stone') {
+        const capRoom = Math.max(0, MAX_INVENTORY_STONE - agent.inventoryStone);
+        recovered = Math.min(scrapQty, capRoom);
+        agent.inventoryStone += recovered;
+        world.ledger.consumedStone -= recovered;
+      }
+      const overflow = scrapQty - recovered;
+      salvaged[mat] = recovered;
+      lost[mat] = baseLoss + overflow;
+    }
+    if (!outcome.brokenExperimentalArtifacts) {
+      outcome.brokenExperimentalArtifacts = [];
+    }
+    outcome.brokenExperimentalArtifacts.push({
+      artifact: expArt,
+      salvaged,
+      lost,
+    });
   };
 
   if (bestAction === 'eat') {
@@ -933,9 +1103,17 @@ export function stepAgentBiologyAndUtility(
       agent.knownDiscoveries.includes(SKILL_RIVER_FORAGING)
         ? 1.25
         : 1.0;
-    const tool = findBestToolFor(agent.tools, ['foraging_stick', 'stone_blade']);
-    const toolBonus =
-      tool?.kind === 'foraging_stick'
+    const expArt = experimentalLearning
+      ? selectBestArtifactByProperty(agent.artifacts ?? [], 'forage', {
+          experimentalOnly: true,
+        })
+      : null;
+    const tool = expArt
+      ? null
+      : findBestToolFor(agent.tools, ['foraging_stick', 'stone_blade']);
+    const toolBonus = expArt
+      ? forageCoefficient(expArt)
+      : tool?.kind === 'foraging_stick'
         ? 1.25
         : tool?.kind === 'stone_blade'
           ? 1.2
@@ -952,7 +1130,9 @@ export function stepAgentBiologyAndUtility(
       currentTile.foodStock -= amount;
       agent.inventoryFood += amount;
       agent.energy = clamp(agent.energy - 0.35, 0, 100);
-      if (tool) {
+      if (expArt) {
+        applyExpWearAndSalvage(expArt, 0.5);
+      } else if (tool) {
         const res = applyToolWear(agent.tools, tool, agent.skills.crafting);
         if (res.broke && res.brokenTool) recordBreak(res.brokenTool);
       }
@@ -968,8 +1148,17 @@ export function stepAgentBiologyAndUtility(
     }
   } else if (bestAction === 'gather_wood' && currentTile) {
     agent.currentAction = 'gather_wood';
-    const tool = findBestToolFor(agent.tools, ['stone_blade']);
-    const toolBonus = tool ? 1.4 : 1.0;
+    const expArt = experimentalLearning
+      ? selectBestArtifactByProperty(agent.artifacts ?? [], 'gather_wood', {
+          experimentalOnly: true,
+        })
+      : null;
+    const tool = expArt ? null : findBestToolFor(agent.tools, ['stone_blade']);
+    const toolBonus = expArt
+      ? extractWoodCoefficient(expArt)
+      : tool
+        ? 1.4
+        : 1.0;
     const skillBonus = 1 + 0.55 * agent.skills.woodcutting;
     const cap = Math.max(0, MAX_INVENTORY_WOOD - agent.inventoryWood);
     const amount = Math.min(cap, currentTile.woodStock, 0.45 * toolBonus * skillBonus);
@@ -977,7 +1166,9 @@ export function stepAgentBiologyAndUtility(
       currentTile.woodStock -= amount;
       agent.inventoryWood += amount;
       agent.energy = clamp(agent.energy - 0.45, 0, 100);
-      if (tool) {
+      if (expArt) {
+        applyExpWearAndSalvage(expArt, 0.8);
+      } else if (tool) {
         const res = applyToolWear(agent.tools, tool, agent.skills.crafting);
         if (res.broke && res.brokenTool) recordBreak(res.brokenTool);
       }
@@ -991,8 +1182,17 @@ export function stepAgentBiologyAndUtility(
     }
   } else if (bestAction === 'gather_stone' && currentTile) {
     agent.currentAction = 'gather_stone';
-    const tool = findBestToolFor(agent.tools, ['stone_blade']);
-    const toolBonus = tool ? 1.2 : 1.0;
+    const expArt = experimentalLearning
+      ? selectBestArtifactByProperty(agent.artifacts ?? [], 'gather_stone', {
+          experimentalOnly: true,
+        })
+      : null;
+    const tool = expArt ? null : findBestToolFor(agent.tools, ['stone_blade']);
+    const toolBonus = expArt
+      ? extractStoneCoefficient(expArt)
+      : tool
+        ? 1.2
+        : 1.0;
     const skillBonus = 1 + 0.55 * agent.skills.mining;
     const cap = Math.max(0, MAX_INVENTORY_STONE - agent.inventoryStone);
     const amount = Math.min(cap, currentTile.stoneStock, 0.4 * toolBonus * skillBonus);
@@ -1000,7 +1200,9 @@ export function stepAgentBiologyAndUtility(
       currentTile.stoneStock -= amount;
       agent.inventoryStone += amount;
       agent.energy = clamp(agent.energy - 0.5, 0, 100);
-      if (tool) {
+      if (expArt) {
+        applyExpWearAndSalvage(expArt, 1.0);
+      } else if (tool) {
         const res = applyToolWear(agent.tools, tool, agent.skills.crafting);
         if (res.broke && res.brokenTool) recordBreak(res.brokenTool);
       }
@@ -1046,8 +1248,17 @@ export function stepAgentBiologyAndUtility(
       }
     }
 
-    const tool = findBestToolFor(agent.tools, ['digging_hoe']);
-    const hoeBonus = tool ? 1.6 : 1.0;
+    const expArt = experimentalLearning
+      ? selectBestArtifactByProperty(agent.artifacts ?? [], 'tend_plot', {
+          experimentalOnly: true,
+        })
+      : null;
+    const tool = expArt ? null : findBestToolFor(agent.tools, ['digging_hoe']);
+    const hoeBonus = expArt
+      ? cultivationCoefficient(expArt)
+      : tool
+        ? 1.6
+        : 1.0;
     const skillKnowBonus = agent.knownDiscoveries.includes(SKILL_AGRICULTURE_TEND)
       ? 1.3
       : 1.0;
@@ -1058,7 +1269,9 @@ export function stepAgentBiologyAndUtility(
     );
     recomputeTileMaxFoodStock(currentTile, world.ledger);
 
-    if (tool) {
+    if (expArt) {
+      applyExpWearAndSalvage(expArt, 0.75);
+    } else if (tool) {
       const res = applyToolWear(agent.tools, tool, agent.skills.crafting);
       if (res.broke && res.brokenTool) recordBreak(res.brokenTool);
     }
@@ -1157,6 +1370,64 @@ export function stepAgentBiologyAndUtility(
         };
       }
     }
+  } else if (bestAction === 'experiment' && expCandidate !== null) {
+    agent.currentAction = 'experiment';
+    agent.lastExperimentTick = tick;
+    const artId = nextExpArtifactId
+      ? nextExpArtifactId()
+      : `exp_artifact_${tick}`;
+    const expRes = executeCombineExperiment(
+      expCandidate,
+      agent,
+      DEFAULT_MATERIAL_REGISTRY,
+      artId,
+      tick
+    );
+
+    const consumedEntries = Object.entries(expRes.consumedMass).sort((a, b) =>
+      a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0
+    );
+    for (const [mat, qty] of consumedEntries) {
+      if (qty <= 0) continue;
+      if (mat === 'food') {
+        agent.inventoryFood = Math.max(0, agent.inventoryFood - qty);
+        world.ledger.consumedFood += qty;
+      } else if (mat === 'wood') {
+        agent.inventoryWood = Math.max(0, agent.inventoryWood - qty);
+        world.ledger.consumedWood += qty;
+      } else if (mat === 'stone') {
+        agent.inventoryStone = Math.max(0, agent.inventoryStone - qty);
+        world.ledger.consumedStone += qty;
+      }
+    }
+
+    if (expRes.combined.artifact) {
+      if (!agent.artifacts) agent.artifacts = [];
+      agent.artifacts.push(expRes.combined.artifact);
+    }
+
+    const rec = recordKnowledgeOutcome(agent.knowledge ?? [], {
+      action: 'combine',
+      inputSignature: expCandidate.inputSignature,
+      context: expCandidate.context,
+      expectedDelta: expCandidate.expectedDelta,
+      observedDelta: expRes.observedDelta,
+      success: expRes.success,
+      origin: 'self_experiment',
+      tick,
+      failureClass: expRes.failureClass,
+    });
+    agent.knowledge = rec.entries;
+    agent.energy = clamp(agent.energy - 0.55, 0, 100);
+
+    outcome.experimentEvent = {
+      isDud: expRes.combined.isDud,
+      stability: expRes.combined.stability,
+      isDesperation: expCandidate.isDesperation,
+      consumedMass: expRes.consumedMass,
+      methodKey: expCandidate.methodKey,
+      artifactId: expRes.combined.artifact?.id,
+    };
   } else {
     agent.currentAction = 'explore';
     let target: { x: number; y: number } | null = null;
@@ -1240,7 +1511,13 @@ export function stepAgentBiologyAndUtility(
       agent.knownDiscoveries.includes(SKILL_COASTAL_SCOUTING)
         ? 0.22
         : 0.45;
-    agent.energy = clamp(agent.energy - coastCost, 0, 100);
+    const heaviestExp = experimentalLearning
+      ? selectBestArtifactByProperty(agent.artifacts ?? [], 'heaviest', {
+          experimentalOnly: true,
+        })
+      : null;
+    const moveMassMult = heaviestExp ? movementEnergyCoefficient(heaviestExp) : 1.0;
+    agent.energy = clamp(agent.energy - coastCost * moveMassMult, 0, 100);
   }
 
   // Emergency auto-eat if critically hungry and carrying food

@@ -71,6 +71,13 @@ import {
   type WorldState,
 } from './world/world.js';
 import {
+  cloneArtifactMassLedger,
+  createEmptyArtifactMassLedger,
+  isExperimentalArtifact,
+  selectBestArtifactByProperty,
+  type ArtifactMassLedger,
+} from './agents/experimentation.js';
+import {
   cacheSpoilageFactor,
   combineMaterialsToArtifact,
   cultivationCoefficient,
@@ -80,6 +87,8 @@ import {
   forageCoefficient,
   type ArtifactState,
 } from './world/materials.js';
+
+export { selectBestArtifactByProperty };
 
 const SEASONS: readonly Season[] = ['spring', 'summer', 'autumn', 'winter'];
 
@@ -106,60 +115,6 @@ export interface MultiResourceConservationTotals {
   tools: ConservationCheck;
 }
 
-export function selectBestArtifactByProperty(
-  artifacts: readonly ArtifactState[],
-  actionName: string
-): ArtifactState | null {
-  let best: ArtifactState | null = null;
-  let bestScore = actionName === 'store_cache' || actionName === 'withdraw_cache' ? 1 : 1;
-
-  for (const art of artifacts) {
-    if (art.durability <= 0) continue;
-    let score: number;
-    let better = false;
-    switch (actionName) {
-      case 'forage':
-        score = forageCoefficient(art);
-        better = score > 1 && (best === null || score > bestScore);
-        break;
-      case 'gather_wood':
-        score = extractWoodCoefficient(art);
-        better = score > 1 && (best === null || score > bestScore);
-        break;
-      case 'gather_stone':
-        score = extractStoneCoefficient(art);
-        better = score > 1 && (best === null || score > bestScore);
-        break;
-      case 'tend_plot':
-        score = cultivationCoefficient(art);
-        better = score > 1 && (best === null || score > bestScore);
-        break;
-      case 'store_cache':
-      case 'withdraw_cache':
-        score = cacheSpoilageFactor(art);
-        better = score < 1 && (best === null || score < bestScore);
-        break;
-      case 'craft_tool':
-      default:
-        return null;
-    }
-
-    if (
-      better ||
-      (best !== null &&
-        score === bestScore &&
-        (actionName === 'store_cache' || actionName === 'withdraw_cache'
-          ? score < 1
-          : score > 1) &&
-        art.id < best.id)
-    ) {
-      best = art;
-      bestScore = score;
-    }
-  }
-  return best;
-}
-
 export class SimulationEngine implements ISimulationEngine {
   private readonly config: WorldConfig;
   private readonly prng: PRNG;
@@ -180,6 +135,11 @@ export class SimulationEngine implements ISimulationEngine {
   private theftsCount = 0;
   private toolsCrafted = 0;
   private toolsBroken = 0;
+  private artifactsCrafted = 0;
+  private artifactsBroken = 0;
+  private experimentAttempts = 0;
+  private experimentDuds = 0;
+  private artifactMassLedger: ArtifactMassLedger = createEmptyArtifactMassLedger();
   private agricultureEventsCount = 0;
   private knowledgeLossesCount = 0;
   private mediatedDisputesCount = 0;
@@ -300,6 +260,11 @@ export class SimulationEngine implements ISimulationEngine {
       theftsCount: this.theftsCount,
       toolsCrafted: this.toolsCrafted,
       toolsBroken: this.toolsBroken,
+      artifactsCrafted: this.artifactsCrafted,
+      artifactsBroken: this.artifactsBroken,
+      experimentAttempts: this.experimentAttempts,
+      experimentDuds: this.experimentDuds,
+      artifactMassLedger: this.artifactMassLedger,
       agricultureEventsCount: this.agricultureEventsCount,
       knowledgeLossesCount: this.knowledgeLossesCount,
       mediatedDisputesCount: this.mediatedDisputesCount,
@@ -460,8 +425,81 @@ export class SimulationEngine implements ISimulationEngine {
         this.prng,
         this.nextMemoryId,
         this.nextToolId,
-        this.agents
+        this.agents,
+        Boolean(this.config.experimentalLearning),
+        () => `exp_artifact_${this.nextArtifactSeq++}`
       );
+
+      if (outcome.experimentEvent) {
+        const exp = outcome.experimentEvent;
+        this.experimentAttempts += 1;
+        if (exp.isDud) this.experimentDuds += 1;
+        else this.artifactsCrafted += 1;
+
+        for (const [mat, qty] of Object.entries(exp.consumedMass)) {
+          if (qty <= 0) continue;
+          if (mat === 'food' || mat === 'wood' || mat === 'stone') {
+            this.artifactMassLedger.input[mat] += qty;
+            if (exp.isDud) {
+              this.artifactMassLedger.dudLost[mat] += qty;
+            }
+          }
+        }
+
+        const matSummary = Object.entries(exp.consumedMass)
+          .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+          .map(([m, q]) => `${m}=${q.toFixed(2)}`)
+          .join(',');
+        this.history.recordEvent({
+          tick: this.tick,
+          year,
+          season,
+          type: 'craft',
+          actorIds: [agent.id],
+          location: { x: agent.x, y: agent.y },
+          summary: exp.isDud
+            ? `${agent.id} failed combine experiment (${matSummary})`
+            : `${agent.id} crafted experimental artifact ${exp.artifactId ?? ''} (${matSummary})`,
+          cause: exp.isDud
+            ? `m5_dud: method=${exp.methodKey}, stability=${exp.stability.toFixed(2)}, desperation=${exp.isDesperation}`
+            : `m5_experiment: method=${exp.methodKey}, stability=${exp.stability.toFixed(2)}, desperation=${exp.isDesperation}`,
+        });
+      }
+
+      if (outcome.brokenExperimentalArtifacts) {
+        const context = preTile
+          ? buildContextPredicate(preTile, biomeBaseFertility(preTile.biome), season)
+          : null;
+        for (const broken of outcome.brokenExperimentalArtifacts) {
+          this.artifactsBroken += 1;
+          for (const [mat, qty] of Object.entries(broken.salvaged)) {
+            if (qty > 0 && (mat === 'food' || mat === 'wood' || mat === 'stone')) {
+              this.artifactMassLedger.salvaged[mat] += qty;
+            }
+          }
+          for (const [mat, qty] of Object.entries(broken.lost)) {
+            if (qty > 0 && (mat === 'food' || mat === 'wood' || mat === 'stone')) {
+              this.artifactMassLedger.lost[mat] += qty;
+            }
+          }
+          if (context) {
+            const sig = buildInputSignatureFromAction(
+              agent.currentAction,
+              broken.artifact
+            );
+            this.recordShadowKnowledge(
+              agent,
+              'apply',
+              sig,
+              context,
+              0.5,
+              -1,
+              false,
+              'breakage'
+            );
+          }
+        }
+      }
 
       if (!outcome.died) {
         this.applyShadowAfterTick(
@@ -891,7 +929,9 @@ export class SimulationEngine implements ISimulationEngine {
 
     const existingById = new Map<string, ArtifactState>();
     for (const art of agent.artifacts ?? []) existingById.set(art.id, art);
-    const aligned: ArtifactState[] = [];
+    const aligned: ArtifactState[] = (agent.artifacts ?? []).filter(
+      isExperimentalArtifact
+    );
     for (const tool of agent.tools) {
       const shadowId = `shadow_${tool.id}`;
       if (craftedDudId !== null && shadowId === craftedDudId) continue;
@@ -1115,6 +1155,11 @@ export class SimulationEngine implements ISimulationEngine {
     this.theftsCount = frame.theftsCount;
     this.toolsCrafted = frame.toolsCrafted;
     this.toolsBroken = frame.toolsBroken;
+    this.artifactsCrafted = frame.artifactsCrafted;
+    this.artifactsBroken = frame.artifactsBroken;
+    this.experimentAttempts = frame.experimentAttempts;
+    this.experimentDuds = frame.experimentDuds;
+    this.artifactMassLedger = cloneArtifactMassLedger(frame.artifactMassLedger);
     this.agricultureEventsCount = frame.agricultureEventsCount;
     this.knowledgeLossesCount = frame.knowledgeLossesCount;
     this.mediatedDisputesCount = frame.mediatedDisputesCount;
@@ -1310,6 +1355,74 @@ export class SimulationEngine implements ISimulationEngine {
       totalEstimatedJsonBytes,
       maxKeyframeBytes,
       avgAgentShadowBytes: agentCount > 0 ? shadowBytesSum / agentCount : 0,
+    };
+  }
+
+  /** Read-only M5.2 experimentation & artifact mass conservation metrics. */
+  public getExperimentationMetrics(): {
+    enabled: boolean;
+    attempts: number;
+    duds: number;
+    artifactsCrafted: number;
+    artifactsBroken: number;
+    livingMethodKeys: string[];
+    failedEntryCount: number;
+    avgKnowledgeConfidence: number;
+    artifactMassCheck: {
+      food: { embodied: number; expected: number; delta: number };
+      wood: { embodied: number; expected: number; delta: number };
+      stone: { embodied: number; expected: number; delta: number };
+    };
+  } {
+    const livingKeys = new Set<string>();
+    let failedEntryCount = 0;
+    let confSum = 0;
+    let confCount = 0;
+    const embodied = { food: 0, wood: 0, stone: 0 };
+
+    for (const agent of this.agents) {
+      for (const art of agent.artifacts ?? []) {
+        if (!isExperimentalArtifact(art)) continue;
+        embodied.food += art.inputMassBreakdown.food ?? 0;
+        embodied.wood += art.inputMassBreakdown.wood ?? 0;
+        embodied.stone += art.inputMassBreakdown.stone ?? 0;
+      }
+      if (!agent.alive) continue;
+      for (const entry of agent.knowledge ?? []) {
+        livingKeys.add(entry.methodKey);
+        if (entry.valence < 0 || entry.failureCount > 0) {
+          failedEntryCount += 1;
+        }
+        confSum += entry.confidence;
+        confCount += 1;
+      }
+    }
+
+    const l = this.artifactMassLedger;
+    const makeCheck = (mat: 'food' | 'wood' | 'stone') => {
+      const expected =
+        l.input[mat] - l.dudLost[mat] - l.salvaged[mat] - l.lost[mat];
+      return {
+        embodied: embodied[mat],
+        expected,
+        delta: embodied[mat] - expected,
+      };
+    };
+
+    return {
+      enabled: Boolean(this.config.experimentalLearning),
+      attempts: this.experimentAttempts,
+      duds: this.experimentDuds,
+      artifactsCrafted: this.artifactsCrafted,
+      artifactsBroken: this.artifactsBroken,
+      livingMethodKeys: Array.from(livingKeys).sort(),
+      failedEntryCount,
+      avgKnowledgeConfidence: confCount > 0 ? confSum / confCount : 0,
+      artifactMassCheck: {
+        food: makeCheck('food'),
+        wood: makeCheck('wood'),
+        stone: makeCheck('stone'),
+      },
     };
   }
 }

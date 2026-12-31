@@ -1,4 +1,8 @@
 import type { AgentState } from '../agents/agent.js';
+import {
+  cloneArtifactMassLedger,
+  type ArtifactMassLedger,
+} from '../agents/experimentation.js';
 import { cloneKnowledgeEntry } from '../agents/knowledge.js';
 import type {
   HistoricalEvent,
@@ -25,6 +29,11 @@ export interface AnnualKeyframe {
   theftsCount: number;
   toolsCrafted: number;
   toolsBroken: number;
+  artifactsCrafted: number;
+  artifactsBroken: number;
+  experimentAttempts: number;
+  experimentDuds: number;
+  artifactMassLedger: ArtifactMassLedger;
   agricultureEventsCount: number;
   knowledgeLossesCount: number;
   mediatedDisputesCount: number;
@@ -109,6 +118,7 @@ export class HistoryLedger {
   public saveKeyframe(frame: AnnualKeyframe): void {
     this.keyframes.set(frame.year, {
       ...frame,
+      artifactMassLedger: cloneArtifactMassLedger(frame.artifactMassLedger),
       previousActiveSkills: [...frame.previousActiveSkills],
       mediumUsageCounts: { ...frame.mediumUsageCounts },
       settlements: cloneSettlements(frame.settlements),
