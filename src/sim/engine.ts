@@ -71,8 +71,13 @@ import {
   type WorldState,
 } from './world/world.js';
 import {
+  cacheSpoilageFactor,
   combineMaterialsToArtifact,
+  cultivationCoefficient,
   DEFAULT_MATERIAL_REGISTRY,
+  extractStoneCoefficient,
+  extractWoodCoefficient,
+  forageCoefficient,
   type ArtifactState,
 } from './world/materials.js';
 
@@ -99,6 +104,60 @@ export interface MultiResourceConservationTotals {
   stone: ConservationCheck;
   seeds: ConservationCheck;
   tools: ConservationCheck;
+}
+
+export function selectBestArtifactByProperty(
+  artifacts: readonly ArtifactState[],
+  actionName: string
+): ArtifactState | null {
+  let best: ArtifactState | null = null;
+  let bestScore = actionName === 'store_cache' || actionName === 'withdraw_cache' ? 1 : 1;
+
+  for (const art of artifacts) {
+    if (art.durability <= 0) continue;
+    let score: number;
+    let better = false;
+    switch (actionName) {
+      case 'forage':
+        score = forageCoefficient(art);
+        better = score > 1 && (best === null || score > bestScore);
+        break;
+      case 'gather_wood':
+        score = extractWoodCoefficient(art);
+        better = score > 1 && (best === null || score > bestScore);
+        break;
+      case 'gather_stone':
+        score = extractStoneCoefficient(art);
+        better = score > 1 && (best === null || score > bestScore);
+        break;
+      case 'tend_plot':
+        score = cultivationCoefficient(art);
+        better = score > 1 && (best === null || score > bestScore);
+        break;
+      case 'store_cache':
+      case 'withdraw_cache':
+        score = cacheSpoilageFactor(art);
+        better = score < 1 && (best === null || score < bestScore);
+        break;
+      case 'craft_tool':
+      default:
+        return null;
+    }
+
+    if (
+      better ||
+      (best !== null &&
+        score === bestScore &&
+        (actionName === 'store_cache' || actionName === 'withdraw_cache'
+          ? score < 1
+          : score > 1) &&
+        art.id < best.id)
+    ) {
+      best = art;
+      bestScore = score;
+    }
+  }
+  return best;
 }
 
 export class SimulationEngine implements ISimulationEngine {
@@ -839,7 +898,11 @@ export class SimulationEngine implements ISimulationEngine {
       const existing = existingById.get(shadowId);
       if (existing) {
         if (Number.isFinite(tool.durability)) {
-          existing.durability = tool.durability;
+          const ratio =
+            tool.maxDurability > 0
+              ? clamp(tool.durability / tool.maxDurability, 0, 1)
+              : 0;
+          existing.durability = ratio * existing.maxDurability;
         }
         aligned.push(existing);
       } else {
@@ -887,7 +950,10 @@ export class SimulationEngine implements ISimulationEngine {
 
     const success = delta > 0.001;
     const expectedDelta = primitive === 'combine' ? 0.5 : 0.25;
-    const primaryArtifact = (agent.artifacts ?? [])[0] ?? null;
+    const primaryArtifact = selectBestArtifactByProperty(
+      agent.artifacts ?? [],
+      actionName
+    );
     const inputSignature = buildInputSignatureFromAction(
       actionName,
       primaryArtifact,
@@ -909,7 +975,7 @@ export class SimulationEngine implements ISimulationEngine {
   private applyShadowTransmission(learnerId: string, teacherId: string): void {
     const learner = this.agents.find((a) => a.id === learnerId);
     const teacher = this.agents.find((a) => a.id === teacherId);
-    if (!learner || !teacher) return;
+    if (!learner || !teacher || !learner.alive || !teacher.alive) return;
     this.ensureShadowState(learner);
 
     const best = (teacher.knowledge ?? [])
@@ -918,7 +984,7 @@ export class SimulationEngine implements ISimulationEngine {
         (a, b) =>
           b.strength - a.strength ||
           b.confidence - a.confidence ||
-          a.methodKey.localeCompare(b.methodKey)
+          (a.methodKey < b.methodKey ? -1 : a.methodKey > b.methodKey ? 1 : 0)
       )[0];
     if (!best) return;
 
@@ -939,7 +1005,7 @@ export class SimulationEngine implements ISimulationEngine {
     );
     if (existingIndex >= 0) {
       const existing = list[existingIndex]!;
-      if (copy.confidence > existing.confidence) {
+      if (!existing.independentlyVerified && copy.confidence > existing.confidence) {
         list[existingIndex] = copy;
       }
     } else {
