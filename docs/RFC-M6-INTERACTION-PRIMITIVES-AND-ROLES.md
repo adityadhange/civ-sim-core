@@ -1,7 +1,7 @@
 # RFC: Milestone 6 — General Interaction Primitives, Verifiable Commitments, Extensible Competence & Socially Recognized Roles
 
 - **Target Repository:** `adityadhange/civ-sim-core`
-- **Branch:** `docs/rfc-m6` (this document is the only file on this branch)
+- **Branch:** `docs/rfc-m6` (this RFC is the only file changed by the branch)
 - **Baseline `main` SHA inspected:** `6d8e6cf` (`6d8e6cf603266f81d579b5037ed0c313ced67371`, PR #2 merge of M5.1 shadow integration; M5.0 + locked M5 RFC + `v0.4.1`)
 - **Unmerged refs inspected strictly read-only:** `docs/m5-4-experiments` @ `e4f2c8c` (`docs/M5-4-EXPERIMENTS-PLAN.md`). `docs/m5-3-spec` @ `8af0cdbb` and `docs/rfc-m7` @ `44a8033` are also read-only references. M5.2 implementation APIs and M5.3 provenance fields remain unmerged dependencies.
 - **Status:** Architecture-only RFC. Zero code, test, config, bundle, or existing-doc modifications.
@@ -128,7 +128,7 @@ Existing gameplay at `6d8e6cf` is built on exactly three raw materials (`food`, 
 
 ### 3.0 Design axioms
 
-A1. **Strictly local:** every primitive requires `Manhattan(a, b) <= PERCEPTION_RADIUS` (agent.ts 49, = 4) and reads only the two agents' bounded state, nearby living peers, and the shared tile. No global queries.
+A1. **Strictly local:** every primitive requires `Manhattan(a, b) <= INTERACTION_RADIUS` (`INTERACTION_RADIUS = 2`); `WITNESS_RADIUS = 4` is reserved for observers/reputation/gossip. Read only the two agents' bounded state, nearby living peers, and the shared tile. No global queries.
 A2. **Domain-neutral:** payloads are typed unions over existing assets (bulk good, `ArtifactState`, `KnowledgeEntry`, cache access grant, labor), never named transaction enums.
 A3. **Deterministic:** all randomness via the injected `PRNG` (`src/sim/prng.ts` 15–59); all orderings via pure ASCII `<`/`>` on ids/keys; all arithmetic clamped and finite.
 A4. **Atomic & conserved:** every state transition either fully applies or fully aborts; `|delta| < 1e-6` on every ledger-checked quantity (Section 3.4).
@@ -160,7 +160,7 @@ interface PromiseRecord {
   promisedRestraint?: { tileX: number; tileY: number; untilTick: number }; // non-aggression / no-withdraw
   createdTick: number;
   deadlineTick: number;
-  witnessIds: string[];             // bounded, living, within PERCEPTION_RADIUS at creation
+  witnessIds: string[];             // max 4 living witnesses within WITNESS_RADIUS at creation
   trustAtStake: number;             // bounded [0, 1]
   status: 'open' | 'kept' | 'broken' | 'expired_incapacitated' | 'cancelled';
 }
@@ -219,7 +219,7 @@ Every M1–M4 social behavior at `6d8e6cf` maps onto primitive compositions with
 
 Preconditions for every mass-moving primitive (`transfer`, `keep` fulfillment, `cooperate` yield split, `contest` recovery):
 
-- P1: both parties `alive` and `Manhattan distance <= PERCEPTION_RADIUS` at the tick of execution (re-verified inside the transition, not trusted from proposal time).
+- P1: both parties `alive` and `Manhattan distance <= INTERACTION_RADIUS` at the tick of execution (re-verified inside the transition, not trusted from proposal time).
 - P2: source stock ≥ quantity before mutation; capacity headroom (`getMaxInventoryFood`, `MAX_INVENTORY_WOOD/STONE`, `MAX_TILE_CACHE_*`, tool slot count) ≥ quantity on the receiving side.
 - P3: the transition applies all debits and credits in one synchronous block with no intervening PRNG draws or world mutation; any failed sub-step aborts the whole transition (rollback-free by construction: state is only mutated after all checks pass).
 - P4: artifacts move by identity (`tools.splice` + `push`, as barter.ts 260–275 already does); `inputMassBreakdown` is never recomputed on transfer, so M5 artifact mass is conserved by identity.
@@ -242,7 +242,7 @@ Under P1–P6, for each tick: `Σ inventories + Σ tile stocks` changes only by 
 ### 4.2 Strictly Local Observability
 
 - Observers of a `keep`/`break`/`contest` resolution: the promisor, the promisee, and `witnessIds` ∩ (living ∧ within `WITNESS_RADIUS` at resolution tick). No global credit bureau, no omniscient breach broadcast.
-- Beyond direct witnesses, information spreads exactly the way reputation already does: trusted local peer gossip inside `computeLocalReputation` (norms.ts 14–37, `trustInPeer > 0.2`, distance ≤ `PERCEPTION_RADIUS_LOCAL = 4`). A breach in camp A is invisible to camp B until a trusted chain carries it — and it decays with memory (`MEMORY_DECAY_FACTOR = 0.985`, `src/sim/agents/memory.ts` line 2).
+- Beyond direct witnesses, information spreads exactly the way reputation already does: trusted local peer gossip inside `computeLocalReputation` (norms.ts 14–37, `trustInPeer > 0.2`, distance ≤ `WITNESS_RADIUS = 4` / existing `PERCEPTION_RADIUS_LOCAL = 4`). A breach in camp A is invisible to camp B until a trusted chain carries it — and it decays with memory (`MEMORY_DECAY_FACTOR = 0.985`, `src/sim/agents/memory.ts` line 2).
 - Promise rejection (`reject`) is observable only by the two parties (plus incidentally nearby peers who *see* the exchange, mirroring the witness pattern of trySteal, interactions.ts 656–682 — recommended default: rejection is pairwise-only; observed refusal enters memory only of the two parties).
 
 ### 4.3 Trust Representation Trade-Off
