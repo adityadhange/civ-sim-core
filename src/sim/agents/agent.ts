@@ -43,6 +43,8 @@ import {
   type ToolItem,
   type ToolKind,
 } from './tools.js';
+import type { KnowledgeEntry, MetaKnowledgeEntry } from './knowledge.js';
+import type { ArtifactState } from '../world/materials.js';
 
 export const PERCEPTION_RADIUS = 4;
 export const BASE_MAX_INVENTORY_FOOD = 8.0;
@@ -91,6 +93,10 @@ export interface AgentState {
   goodLiquidity: { food: number; wood: number; stone: number }; // [0.05, 1.0]
   plotHarvestStreak: { x: number; y: number; count: number } | null;
   deathCause?: 'starvation' | 'old_age' | 'conflict';
+  /** M5 shadow cognition; optional until M5.2/M5.3 make it required. */
+  knowledge?: KnowledgeEntry[];
+  peerHints?: MetaKnowledgeEntry[];
+  artifacts?: ArtifactState[];
 }
 
 export const BASE_GOOD_LIQUIDITY = { food: 0.25, wood: 0.20, stone: 0.15 } as const;
@@ -195,6 +201,9 @@ export function createAgent(
       stone: BASE_GOOD_LIQUIDITY.stone,
     },
     plotHarvestStreak: null,
+    knowledge: [],
+    peerHints: [],
+    artifacts: [],
   };
 }
 
