@@ -558,3 +558,21 @@ Create `src/tests/milestone7.test.ts`. Every experiment separates Tier 1 hard in
 ## Implementation gate
 
 This RFC is an architecture proposal, not authorization to implement M7. Before the first M7 code PR, sign off the eight decisions in Section 12.1, verify the M6 implementation contract against its merged code (not its unmerged RFC), and reconcile the M5.2/M5.3 status against actual mainline. Preserve all six M5 locked decisions and all existing integrity laws.
+
+
+---
+
+## Approved Decisions (Locked — 2027-01-01)
+
+The eight Open Decisions in Section 12.1 are now locked for M7. Where a locked decision differs from or refines draft wording elsewhere in this RFC, the locked decision governs.
+
+1. **Knowledge from Physical Ruins (Decision 1).** Strict Law 5 (Knowledge Mortality): no automatic recipe recovery or post-death reverse-engineering from leftover physical ruins or structures after builder death. Ruins remain ordinary physical shelter, storage, or salvage resources only.
+2. **Buoyancy Physics (Decision 2 — Optional-Extension Guard).** Add `buoyancy` and `waterResistance` strictly as an **optional extension object** on artifacts/structures rather than expanding M5's 10-axis `MATERIAL_PROPERTY_AXES` array or mutating `DEFAULT_MATERIAL_REGISTRY`. This preserves M5.0 schema compatibility and existing registry tests while avoiding false flotation assumptions from mass/rigidity alone.
+3. **World Dimensions (Decision 3).** Retain the default `48×32` (`1,536`-tile) map. Evaluate `64×40` only later if empirical M7 ocean-crossing or divergence runs show cramped dynamics.
+4. **Discovery Semantics (Decision 4).** Retain shared `tile.discovered` as "ever locally observed by any agent" and document that limitation explicitly; defer a per-agent fog-of-war redesign.
+5. **Mountain Traversal (Decision 5).** Keep `mountain` tiles impassable in M7 to preserve scope focus on ocean traversal and collective structures.
+6. **Structure Limits (Decision 6).** Cap tracked contributors at `12` per structure (top-K) and structures at `2` per tile (allowing shelter + storage coexistence while keeping keyframe JSON bounded).
+7. **Genealogy Execution (Decision 7).** Run `GenealogyGraph` analysis strictly on-demand/offline—never inside the per-tick simulation hot loop—and keep it strictly read-only Layer 4 with zero feedback into Layer 1–3 simulation state.
+8. **Historian Export (Decision 8).** Default `HistorianExportV1` to the compact `~12 KB` budget preset (to fit free-tier LLM context windows). Keep any external helper scripts outside `src/sim/`, strictly one-way with zero write-back, `fetch()`, or LLM calls inside `src/sim/`.
+
+*Reconciliation reminder:* M7 implementation remains gated until M5.2–M5.4 and M6 land on `main`; re-verify line references and artifact IDs (`exp_artifact_*` / `artifactMassLedger`) before starting Stage M7.0.
