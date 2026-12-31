@@ -754,8 +754,8 @@ export class SimulationEngine implements ISimulationEngine {
     const postTile = getTile(this.world, agent.x, agent.y) ?? preTile;
 
     let craftDudRecorded = false;
-    let craftStability = outcome.craftedTool ? 0.5 : 0;
-    const dudShadowIds = new Set<string>();
+    let craftStability = 0;
+    let craftedDudId: string | null = null;
 
     // 1. Artifact shadow sync (pure: never touches world.ledger).
     if (outcome.craftedTool) {
@@ -779,7 +779,7 @@ export class SimulationEngine implements ISimulationEngine {
           );
           agent.artifacts.push(combined.artifact);
         } else {
-          dudShadowIds.add(shadowId);
+          craftedDudId = shadowId;
           craftDudRecorded = true;
           if (context) {
             const sig = buildInputSignatureFromAction(
@@ -835,7 +835,7 @@ export class SimulationEngine implements ISimulationEngine {
     const aligned: ArtifactState[] = [];
     for (const tool of agent.tools) {
       const shadowId = `shadow_${tool.id}`;
-      if (dudShadowIds.has(shadowId)) continue;
+      if (craftedDudId !== null && shadowId === craftedDudId) continue;
       const existing = existingById.get(shadowId);
       if (existing) {
         if (Number.isFinite(tool.durability)) {
@@ -912,22 +912,14 @@ export class SimulationEngine implements ISimulationEngine {
     if (!learner || !teacher) return;
     this.ensureShadowState(learner);
 
-    let best: KnowledgeEntry | null = null;
-    const teacherKnowledge = teacher.knowledge ?? [];
-    for (const entry of teacherKnowledge) {
-      if (entry.valence <= 0 || entry.strength <= 0) continue;
-      if (
-        !best ||
-        entry.strength > best.strength ||
-        (entry.strength === best.strength &&
-          entry.confidence > best.confidence) ||
-        (entry.strength === best.strength &&
-          entry.confidence === best.confidence &&
-          entry.methodKey < best.methodKey)
-      ) {
-        best = entry;
-      }
-    }
+    const best = (teacher.knowledge ?? [])
+      .filter((entry) => entry.valence > 0 && entry.strength > 0)
+      .sort(
+        (a, b) =>
+          b.strength - a.strength ||
+          b.confidence - a.confidence ||
+          a.methodKey.localeCompare(b.methodKey)
+      )[0];
     if (!best) return;
 
     const trust = learner.trust[teacher.id] ?? 0.3;
@@ -953,19 +945,19 @@ export class SimulationEngine implements ISimulationEngine {
     } else {
       while (list.length >= MAX_KNOWLEDGE_ENTRIES) {
         let weakestIndex = 0;
+        let weakestScore = computeKnowledgeEvictionScore(list[0]!);
         for (let i = 1; i < list.length; i++) {
-          const a = list[i]!;
-          const b = list[weakestIndex]!;
-          const scoreA = computeKnowledgeEvictionScore(a);
-          const scoreB = computeKnowledgeEvictionScore(b);
+          const score = computeKnowledgeEvictionScore(list[i]!);
+          const current = list[weakestIndex]!;
           if (
-            scoreA < scoreB ||
-            (scoreA === scoreB &&
-              (a.createdTick < b.createdTick ||
-                (a.createdTick === b.createdTick &&
-                  a.methodKey < b.methodKey)))
+            score < weakestScore ||
+            (score === weakestScore &&
+              (list[i]!.createdTick < current.createdTick ||
+                (list[i]!.createdTick === current.createdTick &&
+                  list[i]!.methodKey < current.methodKey)))
           ) {
             weakestIndex = i;
+            weakestScore = score;
           }
         }
         list.splice(weakestIndex, 1);

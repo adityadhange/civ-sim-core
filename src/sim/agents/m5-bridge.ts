@@ -162,9 +162,7 @@ function propertyAxisForPrimitive(
       return 'edge';
     case 'combine':
       return 'workability';
-    case 'apply':
     case 'tend':
-    case 'observe':
       return 'hardness';
     case 'store':
       return 'insulation';
@@ -238,7 +236,7 @@ export function buildInputSignatureFromAction(
   let secondary: InputPropertySignature | null = null;
   if (primaryTool) {
     const keys = Object.keys(primaryTool.inputMassBreakdown).sort();
-    const otherKey = keys.find((k) => k !== material) ?? keys[0];
+    const otherKey = keys.find((k) => k !== material);
     if (otherKey) {
       secondary = {
         material: otherKey,
