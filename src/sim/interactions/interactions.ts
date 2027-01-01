@@ -6,6 +6,11 @@ import {
   setPeerTrust,
   type AgentState,
 } from '../agents/agent.js';
+import {
+  shareNegativeWarning,
+  TEACH_TRUST_THRESHOLD,
+  tryProvenanceTeach,
+} from '../agents/provenance.js';
 import { recordMemory } from '../agents/memory.js';
 import {
   createEmptyActionCounts,
@@ -134,8 +139,21 @@ export function resolveLocalInteractions(
   prng: PRNG,
   nextAgentId: () => string,
   nextMemoryId: () => string,
-  ticksPerYear: number
+  ticksPerYear: number,
+  options?: { experimentalLearning?: boolean }
 ): InteractionEventData[] {
+  const experimentalLearning = options?.experimentalLearning === true;
+  const PROVENANCE_ATTEMPT_COOLDOWN = 30;
+  const canAttemptProvenance = (learner: AgentState): boolean => {
+    if (
+      learner.lastTeachAttemptTick !== undefined &&
+      tick - learner.lastTeachAttemptTick < PROVENANCE_ATTEMPT_COOLDOWN
+    ) {
+      return false;
+    }
+    learner.lastTeachAttemptTick = tick;
+    return true;
+  };
   const events: InteractionEventData[] = [];
   const living = agents.filter((a) => a.alive);
   const aliveSet = new Set(living.map((a) => a.id));
@@ -739,8 +757,47 @@ export function resolveLocalInteractions(
           };
 
           if (!pairOstracized) {
-            tryTeach(a, b);
-            tryTeach(b, a);
+            if (experimentalLearning) {
+              const tryProvenance = (
+                teacher: AgentState,
+                learner: AgentState
+              ): void => {
+                if (!(teacher.knowledge && teacher.knowledge.length > 0)) {
+                  return;
+                }
+                if (
+                  (learner.trust[teacher.id] ?? 0) < TEACH_TRUST_THRESHOLD
+                ) {
+                  return;
+                }
+                if (!canAttemptProvenance(learner)) return;
+                const taught = tryProvenanceTeach(teacher, learner, tick, prng);
+                if (taught.success && taught.transmittedEntry) {
+                  events.push({
+                    type: 'discovery',
+                    actorIds: [learner.id, teacher.id],
+                    location: { x: learner.x, y: learner.y },
+                    summary: `${learner.id} learned method ${taught.transmittedEntry.methodKey} from ${teacher.id}`,
+                    cause: `m5_teach: method=${taught.transmittedEntry.methodKey}, teacher=${teacher.id}, depth=${taught.transmittedEntry.transmissionDepth}`,
+                  });
+                }
+                const warned = shareNegativeWarning(teacher, learner, tick, prng);
+                if (warned.success && warned.warning) {
+                  events.push({
+                    type: 'discovery',
+                    actorIds: [learner.id, teacher.id],
+                    location: { x: learner.x, y: learner.y },
+                    summary: `${learner.id} received warning ${warned.warning.methodKey} from ${teacher.id}`,
+                    cause: `m5_warn: method=${warned.warning.methodKey}, teacher=${teacher.id}, depth=${warned.warning.transmissionDepth}`,
+                  });
+                }
+              };
+              tryProvenance(a, b);
+              tryProvenance(b, a);
+            } else {
+              tryTeach(a, b);
+              tryTeach(b, a);
+            }
           }
 
           // 5. Reproduction (no scripted population caps; requires caloric surplus)

@@ -33,6 +33,12 @@ export interface AnnualKeyframe {
   artifactsBroken: number;
   experimentAttempts: number;
   experimentDuds: number;
+  teachingCount: number;
+  warningCount: number;
+  observationCount: number;
+  verificationMatches: number;
+  verificationMismatches: number;
+  variantCount: number;
   artifactMassLedger: ArtifactMassLedger;
   agricultureEventsCount: number;
   knowledgeLossesCount: number;
@@ -87,6 +93,11 @@ export function cloneAgents(agents: AgentState[]): AgentState[] {
       : [],
     peerHints: a.peerHints ? a.peerHints.map((hint) => ({ ...hint })) : [],
     artifacts: a.artifacts ? a.artifacts.map((art) => cloneArtifact(art)) : [],
+    ...(a.context ? { context: { ...a.context } } : {}),
+    ...(a.teachCooldowns ? { teachCooldowns: { ...a.teachCooldowns } } : {}),
+    ...(a.observeCooldowns
+      ? { observeCooldowns: { ...a.observeCooldowns } }
+      : {}),
   }));
 }
 
